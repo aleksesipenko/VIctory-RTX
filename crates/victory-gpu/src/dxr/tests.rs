@@ -815,7 +815,7 @@ fn index_format_rejects_compressed_typeless_and_validates_indexed() {
             }),
         };
         match geometry::translate(&b, &mut mock_addr)? {
-            Native::Blas(geoms) => Ok(unsafe { geoms[0].Anonymous.Triangles }),
+            Native::Blas(geoms, _) => Ok(unsafe { geoms[0].Anonymous.Triangles }),
             _ => panic!("expected BLAS"),
         }
     };
@@ -1089,4 +1089,333 @@ fn read_patched(side: &Sidecar, src: &ID3D12Resource, len: usize) -> Vec<u8> {
         e.wait(n).unwrap();
     }
     commands::read_bytes(&dst, len).unwrap()
+}
+
+/// A synthetic grid of `w` x `h` quads (two triangles each): its vertex
+/// count and triangles, in an order that visits the triangles with a
+/// stride of `step` (1: row by row; coprime with the count, else the order
+/// repeats) so that clusters come out vertex-bound as well as
+/// triangle-bound.
+fn xdxr_grid(w: u32, h: u32, step: usize) -> (u32, Vec<[u32; 3]>) {
+    let mut tris = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let a = y * (w + 1) + x;
+            let (b, c) = (a + 1, a + w + 1);
+            tris.push([a, b, c]);
+            tris.push([b, c + 1, c]);
+        }
+    }
+    let n = tris.len();
+    let order = (0..n).map(|i| tris[i * step % n]).collect();
+    ((w + 1) * (h + 1), order)
+}
+
+/// Our own encoder of the compressed meshlet stream `decode.hlsl` reads:
+/// triangles go into clusters of at most 128 vertices and 128 triangles in
+/// order. Gives the stream and, per triangle, its cluster's vertex count.
+fn xdxr_encode(tris: &[[u32; 3]]) -> (Vec<u8>, Vec<u32>) {
+    let mut clusters: Vec<(Vec<u32>, Vec<[u32; 3]>)> = vec![];
+    for t in tris {
+        let fits = clusters.last().is_some_and(|(v, ts)| {
+            let new = t.iter().filter(|i| !v.contains(i)).count();
+            ts.len() < 128 && v.len() + new <= 128
+        });
+        if !fits {
+            clusters.push((vec![], vec![]));
+        }
+        let (v, ts) = clusters.last_mut().unwrap();
+        let local = t.map(|i| {
+            v.iter().position(|&j| j == i).unwrap_or_else(|| {
+                v.push(i);
+                v.len() - 1
+            }) as u32
+        });
+        ts.push(local);
+    }
+    let listed: usize = clusters.iter().map(|(v, _)| v.len()).sum();
+    let mut s = vec![];
+    s.extend_from_slice(&(clusters.len() as u16).to_le_bytes());
+    s.extend_from_slice(&0x8000u16.to_le_bytes());
+    s.extend_from_slice(&(tris.len() as u32).to_le_bytes());
+    s.extend_from_slice(&(listed as u32).to_le_bytes());
+    let (mut vbase, mut tbase) = (0u32, 0u32);
+    for (v, ts) in &clusters {
+        let w0 = (v.len() as u32 - 1) | ((ts.len() as u32 - 1) << 7);
+        for w in [w0, vbase | (tbase << 16), 0, 0] {
+            s.extend_from_slice(&w.to_le_bytes());
+        }
+        vbase += v.len() as u32;
+        tbase += ts.len() as u32;
+    }
+    let mut nv = vec![];
+    for (c, (v, ts)) in clusters.iter().enumerate() {
+        for l in ts {
+            s.extend_from_slice(&(l[0] | (l[1] << 7) | (l[2] << 14) | ((c as u32) << 21)).to_le_bytes());
+            nv.push(v.len() as u32);
+        }
+    }
+    for (v, _) in &clusters {
+        for &i in v {
+            s.extend_from_slice(&u16::try_from(i).unwrap().to_le_bytes());
+        }
+    }
+    (s, nv)
+}
+
+fn xdxr_header(stream: &[u8]) -> [u32; 3] {
+    std::array::from_fn(|i| u32::from_le_bytes(stream[4 * i..4 * i + 4].try_into().unwrap()))
+}
+
+#[test]
+fn xdxr_stream_length_matches_the_encoder() {
+    for (w, h, step) in [(1, 1, 1), (12, 12, 1), (30, 20, 7)] {
+        let (_, tris) = xdxr_grid(w, h, step);
+        let (stream, _) = xdxr_encode(&tris);
+        let n = tris.len() as u32;
+        assert_eq!(geometry::stream_len(xdxr_header(&stream), n), Some(stream.len() as u64));
+        assert_eq!(geometry::stream_len(xdxr_header(&stream), n + 1), None);
+    }
+    assert_eq!(geometry::stream_len([0, 1, 3], 1), None, "no cluster");
+    assert_eq!(geometry::stream_len([1, 1, 200], 1), None, "list too long");
+}
+
+#[test]
+fn typeless_expansions_bind_an_aligned_source() {
+    let mut mock_addr = |va: u64, len: u64, align: u64| -> Checked<u64> {
+        if va == 0 || !va.is_multiple_of(align) || len == 0 || va.checked_add(len).is_none() {
+            return Err("invalid GPU input range");
+        }
+        Ok(0x1_0000_0000 + va)
+    };
+    let mut build_for = |index_format: DXGI_FORMAT,
+                         index_buffer: u64,
+                         index_count: u32,
+                         mode: geometry::Decode,
+                         header: Option<[u32; 3]>|
+     -> Checked<(D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC, Vec<geometry::Expand>)> {
+        let mut t = unsafe { triangle().data.triangles };
+        t.index_format = index_format.0 as u32;
+        t.index_buffer = index_buffer;
+        t.index_count = index_count;
+        t.vertex_format = DXGI_FORMAT_R32G32_FLOAT.0 as u32;
+        t.vertex_buffer_stride = 8;
+        let b = capture::Build {
+            desc: guest(0x1000, 1, 1, 0).desc,
+            inputs: Ok(capture::Inputs::Blas(vec![
+                capture::Geometry::Triangles(1, unsafe { triangle().data.triangles }),
+                capture::Geometry::Triangles(1, t),
+            ])),
+            postbuild: vec![],
+            stream: vec![],
+            rehydrate: None,
+        };
+        match geometry::translate_with(&b, &mut mock_addr, mode, &mut |_| header)? {
+            Native::Blas(geoms, ex) => Ok((unsafe { geoms[1].Anonymous.Triangles }, ex)),
+            _ => panic!("expected BLAS"),
+        }
+    };
+    let (off, full, idx) = (
+        geometry::Decode::Off,
+        geometry::Decode::Full,
+        geometry::Decode::Indices,
+    );
+    // Off: refused as before.
+    assert_eq!(
+        build_for(DXGI_FORMAT_R16_TYPELESS, 0x20_0002, 6, off, None).unwrap_err(),
+        "compressed XDXR index format"
+    );
+    // Not a whole number of triangles: refused.
+    assert_eq!(
+        build_for(DXGI_FORMAT_R16_TYPELESS, 0x20_0002, 4, full, None).unwrap_err(),
+        "compressed XDXR index format"
+    );
+    // Decode: the header sizes the bound range; the vertices move to UNORM16 at +2.
+    let (t, ex) = build_for(DXGI_FORMAT_R16_TYPELESS, 0x20_0002, 6, full, Some([1, 2, 4])).unwrap();
+    assert_eq!((t.IndexFormat, t.IndexCount, t.IndexBuffer), (DXGI_FORMAT_R32_UINT, 6, 0));
+    assert_eq!(t.VertexFormat, DXGI_FORMAT_R16G16B16A16_UNORM);
+    assert_eq!(t.VertexBuffer.StartAddress, 0x1_0010_0002);
+    assert_eq!(
+        ex,
+        [geometry::Expand {
+            geom: 1,
+            src: 0x1_0020_0000,
+            shift: 2,
+            tris: 2,
+            vertices: 3,
+            len: 12 + 16 + 8 + 8,
+        }]
+    );
+    let (t, ex) = build_for(DXGI_FORMAT_R16_TYPELESS, 0x20_0000, 6, idx, None).unwrap();
+    assert_eq!(t.VertexFormat, DXGI_FORMAT_R32G32_FLOAT);
+    assert_eq!(t.VertexBuffer.StartAddress, 0x1_0010_0000);
+    assert_eq!((ex[0].shift, ex[0].len), (0, 12 + 26 * 2 + 256));
+    assert_eq!(
+        build_for(DXGI_FORMAT_R16_TYPELESS, 0x20_0002, 6, full, Some([1, 3, 4])).unwrap_err(),
+        "invalid compressed stream header"
+    );
+    // R32 streams are not seen yet: refused.
+    assert_eq!(
+        build_for(DXGI_FORMAT_R32_TYPELESS, 0x20_0004, 6, full, None).unwrap_err(),
+        "compressed XDXR index format"
+    );
+}
+
+/// The decode pass on hardware under the debug layer: synthetic streams of
+/// our own encoder ([`xdxr_encode`]) decode to their triangles (stream at a
+/// 2-byte offset, vertices as UNORM16), and a corrupted stream fails closed
+/// per triangle.
+#[test]
+fn dxr_typeless_expansion_on_hardware() {
+    const NAME: &str = "dxr::tests::dxr_typeless_expansion_on_hardware";
+    if std::env::var_os("VICTORY_TEST_ISOLATED_DXR").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env("VICTORY_TEST_ISOLATED_DXR", "1")
+            .env("VICTORY_NATIVE_RT_DECODE", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated expansion gate failed");
+        return;
+    }
+    if victory_shader::emit::host::enable_debug_layer().is_err() {
+        eprintln!("skipping {NAME}: debug layer unavailable");
+        return;
+    }
+    let Ok(h) = victory_shader::emit::host::Host::new(false) else {
+        eprintln!("skipping {NAME}: no hardware adapter");
+        return;
+    };
+    let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    let ok = unsafe {
+        h.device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS5,
+                (&raw mut o5).cast(),
+                size_of_val(&o5) as u32,
+            )
+            .is_ok()
+    } && o5.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0;
+    if !ok {
+        eprintln!("skipping {NAME}: no DXR 1.1");
+        return;
+    }
+    let (queue, adapter) = unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        (
+            h.device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap(),
+            factory
+                .EnumAdapterByLuid(h.device.GetAdapterLuid())
+                .unwrap(),
+        )
+    };
+    let side = Sidecar::new(&h.device, &queue, Some(&adapter)).unwrap();
+    const BASE: u64 = 0x10_0000;
+    // Builds one typeless geometry (vertices at BASE, the stream at BASE +
+    // `at`) and gives back the pass's output.
+    let run = |dest: u64,
+               fmt: DXGI_FORMAT,
+               vfmt: DXGI_FORMAT,
+               stride: u64,
+               vertices: &[u8],
+               vcount: u32,
+               stream: &[u8],
+               count: u32|
+     -> Vec<u32> {
+        let shift = if fmt == DXGI_FORMAT_R16_TYPELESS { 2 } else { 0 };
+        let at = (vertices.len() as u64 + 16).next_multiple_of(16) + shift;
+        let mut data = vertices.to_vec();
+        data.resize(at as usize, 0);
+        data.extend_from_slice(stream);
+        data.resize(data.len().next_multiple_of(16) + 16, 0);
+        let input = commands::upload(&mut side.lock().mem, &data).unwrap();
+        let mut geom = triangle();
+        unsafe {
+            let t = &mut geom.data.triangles;
+            t.vertex_buffer_va = BASE;
+            t.vertex_format = vfmt.0 as u32;
+            t.vertex_buffer_stride = stride;
+            t.vertex_count = vcount;
+            t.index_format = fmt.0 as u32;
+            t.index_buffer = BASE + at;
+            t.index_count = count;
+        }
+        let header = (stream.len() >= 12).then(|| xdxr_header(stream));
+        let work = capture_build(1, &guest(dest, 1, 1, &raw const geom as u64))
+            .0
+            .into_iter()
+            .map(|o| {
+                Work::bind_with(o, |va, _| Ok((input.clone(), va - BASE)), |_| header)
+            })
+            .collect();
+        side.execute(work);
+        let out = side.lock().pending.back().unwrap().expand.clone().expect("expansion ran");
+        finish(&side);
+        read_patched(&side, &out, count as usize * 4)
+            .chunks_exact(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+            .collect()
+    };
+    // The 8-byte vertex records: x, y, z as UNORM16 in words 1..3.
+    let unorm = |w: u32, n: u32| -> Vec<u8> {
+        (0..n)
+            .flat_map(|i| [0u16, (i % (w + 1) * 1000) as u16, (i / (w + 1) * 1000) as u16, 0])
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    };
+    let flat = |tris: &[[u32; 3]]| -> Vec<u32> { tris.iter().flatten().copied().collect() };
+    let mut tris = 0;
+    let grids = [(1, 1, 1), (12, 12, 1), (30, 20, 7)];
+    for (k, &(w, h, step)) in grids.iter().enumerate() {
+        let (vcount, mesh) = xdxr_grid(w, h, step);
+        let (stream, _) = xdxr_encode(&mesh);
+        let count = 3 * mesh.len() as u32;
+        let got = run(
+            0x1000 * (k as u64 + 1),
+            DXGI_FORMAT_R16_TYPELESS,
+            DXGI_FORMAT_R32G32_FLOAT,
+            8,
+            &unorm(w, vcount),
+            vcount,
+            &stream,
+            count,
+        );
+        assert_eq!(got, flat(&mesh), "grid {w}x{h} step {step}");
+        tris += mesh.len() as u64;
+    }
+    // Corrupted: triangle 5 names a cluster past the last, a triangle in a
+    // cluster of fewer than 128 vertices a local vertex 127.
+    let (vcount, mesh) = xdxr_grid(12, 12, 1);
+    let (mut bad, nv) = xdxr_encode(&mesh);
+    let clusters = usize::from(u16::from_le_bytes([bad[0], bad[1]]));
+    let tri_at = 12 + 16 * clusters;
+    let local = (100..mesh.len()).find(|&t| nv[t] < 128).unwrap();
+    bad[tri_at + 4 * 5 + 2] |= 0xe0;
+    bad[tri_at + 4 * 5 + 3] = 0xff;
+    bad[tri_at + 4 * local] |= 0x7f;
+    let count = 3 * mesh.len() as u32;
+    let got = run(0x8000, DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R32G32_FLOAT, 8, &unorm(12, vcount), vcount, &bad, count);
+    let mut want = flat(&mesh);
+    want[15..18].fill(0);
+    want[3 * local..3 * local + 3].fill(0);
+    assert_eq!(got, want);
+    tris += mesh.len() as u64;
+    {
+        let e = side.lock();
+        let s = &e.stats;
+        assert_eq!(
+            (s.built, s.failed, s.decoded_blas, s.decoded_tris, s.decode_rejected),
+            (4, 0, 4, tris, 2)
+        );
+        assert!(!e.free_expand.is_empty(), "expansion buffer must return to the pool");
+    }
+    drop(side);
+    unsafe { h.device.GetDeviceRemovedReason() }.unwrap();
+    h.check_debug_errors().unwrap();
+    eprintln!("typeless expansion on hardware: {tris} triangles decoded, 2 rejected, debug-layer errors 0");
 }

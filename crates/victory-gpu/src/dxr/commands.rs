@@ -247,6 +247,61 @@ impl Patcher {
     }
 }
 
+/// The pass that turns a compressed index stream into R32 triangles before the
+/// build ([`super::geometry::Expand`], `decode.hlsl`).
+pub(super) struct Expander {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+}
+impl Expander {
+    pub fn new(dev: &ID3D12Device5) -> Checked<Self> {
+        let code = compile(include_str!("decode.hlsl"), s!("main"), s!("cs_5_1"))
+            .map_err(|_| "compile index expansion")?;
+        // SAFETY: embedded root signature, bytecode lives through PSO creation.
+        unsafe {
+            let root: ID3D12RootSignature = dev
+                .CreateRootSignature(0, &code)
+                .map_err(|_| "expansion root signature")?;
+            let pso = dev
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .map_err(|_| "expansion compute PSO")?;
+            Ok(Self { root, pso })
+        }
+    }
+
+    /// Records the pass writing `e.tris * 12` bytes at `dst` (a UAV until the
+    /// caller's barrier); `report` gets the count of triangles made degenerate.
+    pub fn record(
+        &self,
+        list: &ID3D12GraphicsCommandList4,
+        e: &super::geometry::Expand,
+        dst: u64,
+        report: u64,
+    ) {
+        // SAFETY: `e.src` was bound for the bytes the pass may read (rounded up to 4),
+        // `dst` holds `tris * 12`; the flight pins both through its fence.
+        unsafe {
+            list.SetComputeRootSignature(&self.root);
+            list.SetPipelineState(&self.pso);
+            list.SetComputeRootShaderResourceView(1, e.src);
+            list.SetComputeRootUnorderedAccessView(2, dst);
+            list.SetComputeRootUnorderedAccessView(3, report);
+            for first in (0..e.tris).step_by(65535 * 64) {
+                let args = [e.tris, e.vertices, e.shift, e.len, first];
+                list.SetComputeRoot32BitConstants(0, 5, args.as_ptr().cast(), 0);
+                list.Dispatch((e.tris - first).div_ceil(64).min(65535), 1, 1);
+            }
+        }
+    }
+}
+
 /// The readback buffer carries only postbuild sizes, patch audit data and GPU timestamps.
 /// The host never round-trips a vertex or instance to build a TLAS.
 pub(super) struct Commands {

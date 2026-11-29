@@ -4,6 +4,7 @@
 mod abi;
 mod capture;
 mod commands;
+mod dump;
 mod geometry;
 mod memory;
 #[cfg(any(test, feature = "diagnostics"))]
@@ -17,7 +18,7 @@ pub(crate) use geometry::Work;
 pub(crate) use memory::{Budget, slab_headroom};
 
 use capture::{Checked, Op};
-use commands::{Commands, PATCH_REPORT, Patcher, Table, barrier};
+use commands::{Commands, Expander, PATCH_REPORT, Patcher, Table, barrier};
 use geometry::Native;
 use memory::{Memory, Storage};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -243,6 +244,11 @@ struct Stats {
     auto_refused: u64,
     stale: u64,
     gpu_ticks: u64,
+    /// `VICTORY_NATIVE_RT_DECODE`: BLASes and triangles decoded from the
+    /// compressed stream, and triangles that failed a check (made degenerate).
+    decoded_blas: u64,
+    decoded_tris: u64,
+    decode_rejected: u64,
     reasons: BTreeMap<&'static str, u64>,
 }
 impl Stats {
@@ -285,6 +291,11 @@ struct Flight {
     patched: Vec<ID3D12Resource>,
     table_uploads: Vec<ID3D12Resource>,
     sources: Vec<Arc<Entry>>,
+    /// `VICTORY_NATIVE_RT_DUMP_INDICES`: streams and their readback buffers
+    /// (index, vertex) with the bytes copied.
+    dumps: Vec<(dump::Pending, [Option<(ID3D12Resource, u64)>; 2])>,
+    /// The expansion passes' output buffer (back to the pool when done).
+    expand: Option<ID3D12Resource>,
 }
 
 struct Engine {
@@ -302,6 +313,9 @@ struct Engine {
     free_table_uploads: Vec<ID3D12Resource>,
     free_inst: Vec<ID3D12Resource>,
     patch: Patcher,
+    decode: Option<Expander>,
+    /// Pooled buffers for the expansion passes' output, one per flight.
+    free_expand: Vec<ID3D12Resource>,
     scratch: Option<(u64, ID3D12Resource)>,
     pending: VecDeque<Flight>,
     pool: Vec<Commands>,
@@ -360,6 +374,13 @@ impl Sidecar {
             free_table_uploads: Vec::new(),
             free_inst: Vec::new(),
             patch: Patcher::new(&dev)?,
+            decode: if geometry::decode_mode() != geometry::Decode::Off {
+                tracing::info!(target:"victory_gpu::host", mode=?geometry::decode_mode(), "native RT: compressed geometry decoded (VICTORY_NATIVE_RT_DECODE)");
+                Some(Expander::new(&dev)?)
+            } else {
+                None
+            },
+            free_expand: Vec::new(),
             scratch: None,
             pending: VecDeque::new(),
             pool: vec![],
@@ -393,6 +414,7 @@ impl Sidecar {
             }),
             input: Ok(Native::Tlas(0, 0)),
             buffers: vec![],
+            dumps: Default::default(),
         };
         e.submit(Arc::from([w]), Origin::Empty)?;
         e.wait(1)?;
@@ -521,7 +543,8 @@ impl Engine {
         tracing::info!(target:"victory_gpu::host", input_items, submitted_items=s.input+lost, pending_items,
             built=s.built, skipped=s.skipped, failed=s.failed+lost,
             dynamic_blas=s.dynamic, static_blas=s.static_blas,refits=s.refits,tlas=s.tlas,tlas_reused=s.tlas_reused,blas_batched=s.blas_batched,compacted=s.compacted+s.auto_compacted, auto_compacted=s.auto_compacted, auto_refused=s.auto_refused,
-            missing_blas=s.missing_blas,stale_tlas=s.stale, empty_tlas_fallbacks=EMPTY_TLAS_FALLBACKS.load(Relaxed), pending_batches=self.pending.len(), reasons=?s.reasons,
+            missing_blas=s.missing_blas,stale_tlas=s.stale,
+            decoded_blas=s.decoded_blas, decoded_tris=s.decoded_tris, decode_rejected=s.decode_rejected, empty_tlas_fallbacks=EMPTY_TLAS_FALLBACKS.load(Relaxed), pending_batches=self.pending.len(), reasons=?s.reasons,
             slab_mb=memory::slab_bytes()>>20, local_bytes=local, non_local_bytes=other, budget_bytes=budget,
             limit_bytes=memory::limit(self.mem.cap,budget), local_peak_bytes=local_peak,
             non_local_delta=other as i64-self.mem.start[3] as i64,private_commit_delta=private as i64-self.private_start as i64,
@@ -570,8 +593,26 @@ impl Engine {
             };
             let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
             self.stats.gpu_ticks += u64_at(8).saturating_sub(u64_at(0));
+            if let Some(buf) = f.expand
+                && self.free_expand.len() < 4
+            {
+                self.free_expand.push(buf);
+            }
+            for (p, rb) in f.dumps {
+                p.write(rb.map(|r| {
+                    r.and_then(|(buf, len)| commands::read_bytes(&buf, len as usize).ok())
+                        .unwrap_or_default()
+                }));
+            }
             let mut obs_iter = f.observations.into_iter();
             while let Some(obs) = obs_iter.next() {
+                if !obs.entry.top && matches!(obs.kind, Kind::Dynamic | Kind::Static | Kind::Refit) {
+                    // The decode pass's rejected triangles (0 without one):
+                    // report bytes 8..12 of a BLAS.
+                    let at = obs.offset as usize + 8;
+                    self.stats.decode_rejected +=
+                        u64::from(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()));
+                }
                 let is_latest_write = obs.entry.write_serial.load(Relaxed) == obs.write_serial;
                 let size = u64_at(obs.offset as usize);
                 if size == 0 || size > obs.entry.storage.bytes {
@@ -836,6 +877,7 @@ impl Engine {
                 },
                 input: Ok(Native::Copy),
                 buffers: vec![],
+                dumps: Default::default(),
             });
         }
         if !ops.is_empty() {
@@ -923,10 +965,39 @@ impl Engine {
             patched: vec![],
             table_uploads: vec![],
             sources: vec![],
+            dumps: vec![],
+            expand: None,
         };
+        for w in work.iter() {
+            let pending = std::mem::take(&mut *w.dumps.lock().unwrap_or_else(|e| e.into_inner()));
+            for p in pending {
+                let mut rb = [None, None];
+                for (k, src) in p.gpu.iter().enumerate() {
+                    let Some(src) = src else { continue };
+                    let Ok(buf) = self.mem.buffer(
+                        src.len,
+                        D3D12_HEAP_TYPE_READBACK,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_FLAG_NONE,
+                    ) else {
+                        continue;
+                    };
+                    // SAFETY: the range lies in the host copy (checked when found); the
+                    // pending dump keeps the source, the flight the readback, past the fence.
+                    unsafe {
+                        f.cmd
+                            .list
+                            .CopyBufferRegion(&buf, 0, &src.buffer, src.offset, src.len)
+                    };
+                    rb[k] = Some((buf, src.len));
+                }
+                f.dumps.push((p, rb));
+            }
+        }
+        let expanded = self.expand(&mut f, &work);
         let mut scratch_batch = ScratchBatcher::default();
         let mut offset = 16;
-        for w in work.iter() {
+        for (i, w) in work.iter().enumerate() {
             let res = match &w.op {
                 Op::Build(b) => self.build(
                     &mut f,
@@ -935,6 +1006,7 @@ impl Engine {
                     b,
                     offset,
                     origin == Origin::Empty,
+                    expanded[i].as_deref(),
                 ),
                 Op::Copy { dst, src, mode } => {
                     scratch_batch.flush(&f.cmd.list);
@@ -1066,6 +1138,91 @@ impl Engine {
         Ok((*cap, buf.clone()))
     }
 
+    /// Runs the expansion passes of every BLAS in `work` that has some, into
+    /// one pooled buffer, ahead of all builds (one state change for all of it).
+    /// Gives each such work its geometries with the index buffers filled in;
+    /// `None` where it has none or the pass could not be recorded.
+    fn expand(
+        &mut self,
+        f: &mut Flight,
+        work: &[Work],
+    ) -> Vec<Option<Vec<D3D12_RAYTRACING_GEOMETRY_DESC>>> {
+        let mut out: Vec<Option<Vec<D3D12_RAYTRACING_GEOMETRY_DESC>>> = vec![None; work.len()];
+        let size = |e: &geometry::Expand| (u64::from(e.tris) * 12).next_multiple_of(256);
+        let need: u64 = work
+            .iter()
+            .filter_map(|w| match &w.input {
+                Ok(Native::Blas(_, ex)) => Some(ex.iter().map(size).sum::<u64>()),
+                _ => None,
+            })
+            .sum();
+        if need == 0 {
+            return out;
+        }
+        let buf = match self.take_expand(need) {
+            Ok(buf) => buf,
+            Err(_) => return out,
+        };
+        let base = unsafe { buf.GetGPUVirtualAddress() };
+        let report = unsafe { f.cmd.report.GetGPUVirtualAddress() };
+        // SAFETY: a pooled or new buffer, COMMON (decayed) at the start of the list.
+        unsafe {
+            f.cmd.list.ResourceBarrier(&[crate::host::transition(
+                &buf,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        let (mut at, mut roff) = (0u64, 16u64);
+        for (i, w) in work.iter().enumerate() {
+            if let Ok(Native::Blas(g, ex)) = &w.input
+                && !ex.is_empty()
+                && let Some(pass) = &self.decode
+            {
+                let mut geoms = g.clone();
+                for e in ex {
+                    pass.record(&f.cmd.list, e, base + at, report + roff + 8);
+                    // (a triangle geometry: the expansion came from one)
+                    geoms[e.geom].Anonymous.Triangles.IndexBuffer = base + at;
+                    at += size(e);
+                    self.stats.decoded_tris += u64::from(e.tris);
+                }
+                self.stats.decoded_blas += 1;
+                out[i] = Some(geoms);
+            }
+            roff += report_size(w);
+        }
+        // SAFETY: as above; the global barrier orders the report counters
+        // before the builds' postbuild writes.
+        unsafe {
+            f.cmd.list.ResourceBarrier(&[crate::host::transition(
+                &buf,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )]);
+        }
+        barrier(&f.cmd.list);
+        f.expand = Some(buf);
+        out
+    }
+
+    fn take_expand(&mut self, need: u64) -> Checked<ID3D12Resource> {
+        if let Some(i) = self
+            .free_expand
+            .iter()
+            .position(|b| unsafe { b.GetDesc() }.Width >= need)
+        {
+            return Ok(self.free_expand.swap_remove(i));
+        }
+        self.mem.buffer(
+            need.checked_next_power_of_two().unwrap_or(need).max(1 << 20),
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn build(
         &mut self,
         f: &mut Flight,
@@ -1074,6 +1231,7 @@ impl Engine {
         b: &capture::Build,
         off: u64,
         empty: bool,
+        expanded: Option<&[D3D12_RAYTRACING_GEOMETRY_DESC]>,
     ) -> Checked<()> {
         const UPDATE: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0;
         const ALLOW: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0;
@@ -1096,7 +1254,7 @@ impl Engine {
             flags.0 |= ALLOW;
         }
         let shape = match native {
-            Native::Blas(g) if flags.0 & ALLOW != 0 || raw & UPDATE != 0 => {
+            Native::Blas(g, _) if flags.0 & ALLOW != 0 || raw & UPDATE != 0 => {
                 geometry::update_shape(g)
             }
             _ => None,
@@ -1122,6 +1280,13 @@ impl Engine {
                     && (!auto_refit || period == 0 || e.consecutive_refits < period)
             })
             .cloned();
+        // Typeless streams read the expansion pass's R32 output ([`Engine::expand`]).
+        if let Native::Blas(_, ex) = native
+            && !ex.is_empty()
+            && expanded.is_none()
+        {
+            return Err("typeless index expansion unavailable");
+        }
         let mut inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
             Type: if top {
                 D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
@@ -1133,7 +1298,8 @@ impl Engine {
             ..Default::default()
         };
         let (num, inst_src) = match native {
-            Native::Blas(g) => {
+            Native::Blas(g, _) => {
+                let g = expanded.unwrap_or(g);
                 inputs.NumDescs = g.len() as u32;
                 inputs.Anonymous.pGeometryDescs = g.as_ptr();
                 (0, 0)
