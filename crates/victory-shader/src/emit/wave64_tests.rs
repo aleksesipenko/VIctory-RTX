@@ -123,6 +123,16 @@ fn lowered_counted(
     host_wave: u32,
     counted: bool,
 ) -> Result<HostShader, ShaderError> {
+    lowered_with_wave_size(native, p, wide, host_wave, counted).map(|(shader, _)| shader)
+}
+
+fn lowered_with_wave_size(
+    native: &NativeProgram,
+    p: &ir::Program,
+    wide: &HashSet<usize>,
+    host_wave: u32,
+    counted: bool,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
     let st = structure::structure_wide(p, wide).expect("structure");
     let res = resource::track(p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(p, native).expect("io::raise");
@@ -140,7 +150,7 @@ fn lowered_counted(
     }, counted);
     lower::TEST_HOST_WAVE.set(was);
     let lowered = lowered?;
-    Ok(HostShader {
+    let shader = HostShader {
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -150,7 +160,60 @@ fn lowered_counted(
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
-    })
+    };
+    Ok((shader, lowered.wave_size))
+}
+
+#[test]
+fn a_first_lane_read_on_its_own_uses_both_halves() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let require_gpu = std::env::var_os("VICTORY_WAVE64_REQUIRE_GPU").is_some();
+    if require_gpu {
+        let host = Host::new(false).expect("expected a hardware device");
+        let adapter = host.adapter_name().expect("expected an adapter name");
+        let (wave, _) = host.translation_caps().expect("expected wave capabilities");
+        assert_eq!(wave, 32);
+        eprintln!("adapter={adapter} wave_max={wave}");
+    }
+    for masked in [false, true] {
+        let mut words = vec![0x4A06_0081]; // v_add_nc_u32 v3, 1, v0
+        if masked {
+            words.extend_from_slice(&[
+                0x7D86_0000, // v_cmp_le_u32 vcc, s0, v0
+                0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            ]);
+        }
+        words.push(0x7E0C_0503); // v_readfirstlane_b32 s6, v3
+        if masked {
+            words.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
+        }
+        words.extend_from_slice(&[
+            0x7E04_0206, // v_mov_b32 v2, s6
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0x38 << 26 | 0x1C << 18 | 1 << 12,
+            0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+        ]);
+        let native = native(&words);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        assert!(p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "v_readfirstlane_b32"));
+        let (shader, wave_size) =
+            lowered_with_wave_size(&native, &p, &HashSet::new(), 32, false).expect("lower");
+        match validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            Ok(mut v) => v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed"),
+            Err(e) if require_gpu => panic!("DXIL validator unavailable: {e}"),
+            Err(_) => {}
+        }
+        let first = if masked { 40 } else { 0 };
+        match whole_uav(&shader, [first, 0], 64) {
+            Some(out) => {
+                assert_eq!(out, vec![first + 1; 64], "masked {masked}");
+                eprintln!("ran on the hardware device: every lane reads the console wave's first value (masked {masked})");
+            }
+            None if require_gpu => panic!("missing GPU readback"),
+            None => {}
+        }
+        assert_eq!(wave_size, Some(32));
+    }
 }
 
 /// 64 threads in one console wave: thread t holds the 16-bit float with bits 0x3C00 + 37 t

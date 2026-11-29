@@ -1765,6 +1765,30 @@ impl<'a> Lower<'a> {
             s.threads = Some(cs.threads);
             s.lds_dwords = if lift.dead_lds { 0 } else { cs.lds_bytes() / 4 };
             title_lds_dwords = s.lds_dwords;
+            let mut wave = if x.native.wave64 { 64 } else { 32 };
+            let group = cs.threads.iter().product::<u32>();
+            let one_wave = group <= wave;
+            // A first-lane read can cross halves on its own. Only introduce an
+            // exchange for a full console wave where all varying reads converge.
+            let first_lane = wave == 64 && group == 64 && host_max_wave() == 32 && {
+                let reads: Vec<_> = p.blocks.iter().enumerate()
+                    .filter(|(b, _)| !lift.removed(*b))
+                    .flat_map(|(b, block)| block.insts.iter().filter_map(move |inst| {
+                        let Fields::Valu(v) = &inst.fields else { return None };
+                        if inst.name() != "v_readfirstlane_b32"
+                            || inst.writes.first().is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
+                        {
+                            return None;
+                        }
+                        let Some(&Operand::Vector { reg, .. }) = v.src.first() else { return None };
+                        Some((b, inst.read(Reg::V(reg))?))
+                    })).collect();
+                !reads.is_empty() && all_lane_blocks(x.st).is_some_and(|all| {
+                    let uniform = lane_uniform(p, x.st, &all, wave_tid(p, x));
+                    let mut varying = reads.iter().filter(|(_, v)| !uniform.contains(v)).peekable();
+                    varying.peek().is_some() && varying.all(|(b, _)| all[*b])
+                })
+            };
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
@@ -1777,12 +1801,9 @@ impl<'a> Lower<'a> {
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
-            }) || lane_constant_masks(x.st)
+            }) || first_lane || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
                 || !x.st.wide.is_empty();
-            let mut wave = if x.native.wave64 { 64 } else { 32 };
-            let group = cs.threads.iter().product::<u32>();
-            let one_wave = group <= wave;
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
             // `ds_swizzle`, `ds_bpermute`, `v_permlane16` / `v_permlanex16`, which the ISA
@@ -1798,7 +1819,7 @@ impl<'a> Lower<'a> {
                         || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                         || n.starts_with("ds_permute")
                         || reads_mask_as_data(x.st, i)
-                }) || lane_constant_masks(x.st)
+                }) || first_lane || lane_constant_masks(x.st)
                     || !x.st.wide.is_empty();
                 if !crosses && (s.lds_dwords == 0 || group <= 32) {
                     wave = 32;
@@ -1869,6 +1890,9 @@ impl<'a> Lower<'a> {
                     }
                     if lane_constant_masks(x.st) {
                         why.push("lane-constant mask");
+                    }
+                    if first_lane {
+                        why.push("v_readfirstlane");
                     }
                     if s.lds_dwords > 0 && group > 32 {
                         why.push("LDS in a group over 32");
@@ -10258,11 +10282,10 @@ impl<'a> Lower<'a> {
                     _ => true,
                 };
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
-                // Alike in every lane the console runs: threads past a DispatchX count
-                // (`partial_active`) skipped the LDS and memory reads it is made of and hold
-                // another value, so the first lane is the first of the others.
+                // Threads past a DispatchX count stay for the exchange barriers.
+                // They are outside EXEC and must never supply the first value.
                 let guard = match (guard, self.partial_active) {
-                    (g, Some(on)) if halves && alike => {
+                    (g, Some(on)) if halves => {
                         Some(g.map_or(on, |g| self.s.m.bin(self.cur, Bin::And, g, on)))
                     }
                     (g, _) => g,
