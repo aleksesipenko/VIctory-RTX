@@ -242,6 +242,7 @@ pub(super) fn save(
                 D3D12_HEAP_TYPE_READBACK,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_FLAG_NONE,
+                memory::Class::Report,
             ))?)
         } else {
             None
@@ -305,12 +306,14 @@ fn seeds(e: &mut Engine, t: &Transfer, out: &mut Output) -> io::Result<()> {
         D3D12_HEAP_TYPE_DEFAULT,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        memory::Class::Report,
     ))?;
     let rb = checked(e.mem.buffer(
         n,
         D3D12_HEAP_TYPE_READBACK,
         D3D12_RESOURCE_STATE_COPY_DEST,
         D3D12_RESOURCE_FLAG_NONE,
+        memory::Class::Report,
     ))?;
     checked(t.run(e, |l| unsafe {
         l.EmitRaytracingAccelerationStructurePostbuildInfo(
@@ -338,12 +341,14 @@ fn seeds(e: &mut Engine, t: &Transfer, out: &mut Output) -> io::Result<()> {
         D3D12_HEAP_TYPE_DEFAULT,
         D3D12_RESOURCE_STATE_COMMON,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        memory::Class::Report,
     ))?;
     let read = checked(e.mem.buffer(
         max,
         D3D12_HEAP_TYPE_READBACK,
         D3D12_RESOURCE_STATE_COPY_DEST,
         D3D12_RESOURCE_FLAG_NONE,
+        memory::Class::Report,
     ))?;
     for ((key, entry), size) in live.into_iter().zip(sizes) {
         if size < size_of::<D3D12_SERIALIZED_RAYTRACING_ACCELERATION_STRUCTURE_HEADER>() as u64 {

@@ -1989,12 +1989,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
+        // So is what is kept for native RT ([`crate::dxr::card_room_kept`]:
+        // none without it).
         Some([budget, used, ..]) => {
+            let line = room_line(budget);
             used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept()
-                + crate::dxr::slab_headroom()
-                < budget / 100 * room_percent()
+                + crate::dxr::card_room_kept(budget, line)
+                < line
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -2058,6 +2061,12 @@ pub(crate) fn room_lately() -> bool {
 /// 1 MiB up take 449 MB more of the card than before (941 against 492),
 /// and 94 gives the textures about that much back.
 #[cfg(windows)]
+/// The line [`room`] holds the card's use under: `budget` times
+/// [`room_percent`].
+pub(crate) fn room_line(budget: u64) -> u64 {
+    budget / 100 * room_percent()
+}
+
 fn room_percent() -> u64 {
     static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *PERCENT.get_or_init(|| {
@@ -2340,7 +2349,7 @@ pub(crate) fn let_go_idle() {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept()
-                + crate::dxr::slab_headroom();
+                + crate::dxr::card_room_kept(budget, room_line(budget));
             crate::host::vram_keep(budget, used)
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),

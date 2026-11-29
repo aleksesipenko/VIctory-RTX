@@ -967,6 +967,7 @@ fn assert_trace(
             D3D12_HEAP_TYPE_DEFAULT,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            memory::Class::Report,
         )
         .unwrap();
     let read = e
@@ -976,6 +977,7 @@ fn assert_trace(
             D3D12_HEAP_TYPE_READBACK,
             D3D12_RESOURCE_STATE_COPY_DEST,
             D3D12_RESOURCE_FLAG_NONE,
+            memory::Class::Report,
         )
         .unwrap();
     unsafe {
@@ -1066,6 +1068,7 @@ fn read_patched(side: &Sidecar, src: &ID3D12Resource, len: usize) -> Vec<u8> {
             D3D12_HEAP_TYPE_READBACK,
             D3D12_RESOURCE_STATE_COPY_DEST,
             D3D12_RESOURCE_FLAG_NONE,
+            memory::Class::Report,
         )
         .unwrap();
     // Separate Execute on the same queue: the buffer has decayed to COMMON.
@@ -1418,4 +1421,126 @@ fn dxr_typeless_expansion_on_hardware() {
     unsafe { h.device.GetDeviceRemovedReason() }.unwrap();
     h.check_debug_errors().unwrap();
     eprintln!("typeless expansion on hardware: {tris} triangles decoded, 2 rejected, debug-layer errors 0");
+}
+
+#[test]
+fn expansion_pool_is_bounded_by_count_and_bytes() {
+    let mut pool: Vec<u64> = Vec::new();
+    for w in [1 << 20, 2 << 20, 4 << 20, 8 << 20, 16 << 20] {
+        pool_bounded(&mut pool, w, |&w| w);
+    }
+    // Five given back: the smallest goes.
+    pool.sort();
+    assert_eq!(pool, [2 << 20, 4 << 20, 8 << 20, 16 << 20]);
+    // Past the bytes the largest goes, even the one just given back.
+    pool_bounded(&mut pool, 512 << 20, |&w| w);
+    pool.sort();
+    assert_eq!(pool, [2 << 20, 4 << 20, 8 << 20, 16 << 20]);
+    pool_bounded(&mut pool, 200 << 20, |&w| w);
+    assert_eq!(pool.len(), 4);
+    assert!(pool.iter().sum::<u64>() <= MAX_FREE_EXPAND_BYTES);
+    assert!(pool.contains(&(200 << 20)));
+}
+
+/// A title that rebuilds the same dynamic BLAS at the same address every
+/// frame and a TLAS over it, standing still: after the first frames
+/// the sidecar's own bytes stay flat, the old BLAS slices go back to the
+/// slab once the GPU is past them, and only one BLAS stays named.
+#[test]
+fn dxr_steady_rebuilds_keep_own_memory_flat() {
+    const NAME: &str = "dxr::tests::dxr_steady_rebuilds_keep_own_memory_flat";
+    if std::env::var_os("VICTORY_TEST_ISOLATED_DXR").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env("VICTORY_TEST_ISOLATED_DXR", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated steady-state gate failed");
+        return;
+    }
+    let Ok(h) = victory_shader::emit::host::Host::new(false) else {
+        eprintln!("skipping {NAME}: no hardware adapter");
+        return;
+    };
+    let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    let ok = unsafe {
+        h.device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS5,
+                (&raw mut o5).cast(),
+                size_of_val(&o5) as u32,
+            )
+            .is_ok()
+    } && o5.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0;
+    if !ok {
+        eprintln!("skipping {NAME}: no DXR 1.1");
+        return;
+    }
+    let (queue, adapter) = unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        (
+            h.device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap(),
+            factory.EnumAdapterByLuid(h.device.GetAdapterLuid()).unwrap(),
+        )
+    };
+    let side = Sidecar::new(&h.device, &queue, Some(&adapter)).unwrap();
+    let geom = triangle();
+    let blas = guest(0x1000, 1, 1, &raw const geom as u64);
+    let vb: Vec<_> = [0f32, 0., 0., 1., 0., 0., 0., 1., 0.]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let vertex = commands::upload(&mut side.lock().mem, &vb).unwrap();
+    let input = commands::upload(&mut side.lock().mem, &instance(0x1000)).unwrap();
+    let tlas = guest(0x3000, 0, 1, 0x30_0000);
+    let frame = || {
+        send(&side, capture_build(1, &blas), &vertex);
+        send(&side, capture_build(1, &tlas), &input);
+        side.collect();
+    };
+    for _ in 0..32 {
+        frame();
+    }
+    finish(&side);
+    let (own, slab) = (memory::own_local(), memory::slab_bytes());
+    let classes = |_: ()| {
+        [Class::Slab, Class::Tlas, Class::Scratch, Class::Expand, Class::Instances, Class::Table, Class::Report, Class::Host]
+            .map(memory::own)
+    };
+    let before = classes(());
+    for _ in 0..400 {
+        frame();
+    }
+    finish(&side);
+    let e = side.lock();
+    let c = e.census();
+    eprintln!(
+        "steady rebuilds: own {own} -> {} bytes ({before:?} -> {:?}), slab {slab} -> {}, census {c:?}, dynamic_blas={} tlas={} reused={}",
+        memory::own_local(),
+        classes(()),
+        memory::slab_bytes(),
+        e.stats.dynamic,
+        e.stats.tlas,
+        e.stats.tlas_reused
+    );
+    assert_eq!(e.stats.failed, 0);
+    assert_eq!(e.stats.dynamic, 432);
+    assert_eq!(memory::slab_bytes(), slab, "no new slab for rebuilds at the same address");
+    // BLAS slabs, TLAS, scratch and expansion output exactly flat; the
+    // bounded pools (instances, tables, reports, uploads) may still fill to
+    // their bounds while in-flight counts vary.
+    let after = classes(());
+    assert_eq!(after[..4], before[..4], "own bytes grew in a still scene");
+    assert!(memory::own_local() <= own + (16 << 20));
+    assert_eq!(c.blas_entries, 1);
+    assert_eq!(c.blas_retiring, 0, "old BLAS slices retire once the GPU is past them");
+    assert!(memory::own(Class::Slab) >= c.blas_live && memory::own(Class::Tlas) > 0);
+    drop(e);
+    drop(side);
+    unsafe { h.device.GetDeviceRemovedReason() }.unwrap();
 }

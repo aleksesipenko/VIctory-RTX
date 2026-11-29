@@ -15,12 +15,12 @@ mod tests;
 pub use abi::{GuestBatchedDesc2, GuestBuildAsDesc};
 pub use capture::{Captured, capture_build, capture_rehydrate};
 pub(crate) use geometry::Work;
-pub(crate) use memory::{Budget, slab_headroom};
+pub(crate) use memory::{Budget, card_room_kept, slab_headroom};
 
 use capture::{Checked, Op};
 use commands::{Commands, Expander, PATCH_REPORT, Patcher, Table, barrier};
 use geometry::Native;
-use memory::{Memory, Storage};
+use memory::{Class, Memory, Storage};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -45,6 +45,32 @@ const MIN_INST_POOL_BYTES: u64 = 64 * 1024;
 const MAX_POOLED_INST_BYTES: u64 = 4 << 20;
 const MAX_FREE_INST: usize = 8;
 const MAX_FREE_TABLES: usize = 4;
+/// Idle expansion output buffers kept: at most this many, of at most this
+/// many bytes in all (one batch's buffer is a power of two of its triangles).
+const MAX_FREE_EXPAND: usize = 4;
+const MAX_FREE_EXPAND_BYTES: u64 = 256 << 20;
+
+/// Gives `item` back to `pool` within [`MAX_FREE_EXPAND`] and
+/// [`MAX_FREE_EXPAND_BYTES`]: past the bytes the largest go, past the count
+/// the smallest.
+fn pool_bounded<T>(pool: &mut Vec<T>, item: T, width: impl Fn(&T) -> u64) {
+    pool.push(item);
+    loop {
+        let total: u64 = pool.iter().map(&width).sum();
+        let pick = if total > MAX_FREE_EXPAND_BYTES {
+            pool.iter().enumerate().max_by_key(|(_, b)| width(b))
+        } else if pool.len() > MAX_FREE_EXPAND {
+            pool.iter().enumerate().min_by_key(|(_, b)| width(b))
+        } else {
+            break;
+        };
+        let i = pick.map(|(i, _)| i).unwrap();
+        pool.swap_remove(i);
+    }
+}
+fn pool_expand(pool: &mut Vec<ID3D12Resource>, buf: ID3D12Resource) {
+    pool_bounded(pool, buf, |b| unsafe { b.GetDesc() }.Width);
+}
 const DEFAULT_REFIT_PERIOD: u32 = 64;
 
 fn refit_dynamic_blas() -> bool {
@@ -191,6 +217,8 @@ struct Entry {
     update_scratch: u64,
     full_size: u64,
     consecutive_refits: u32,
+    /// A compacted copy (for the totals' census).
+    compacted: bool,
     compact_size: AtomicU64,
     ready: AtomicBool,
     deps: Mutex<Option<Vec<(u64, u64)>>>,
@@ -278,6 +306,16 @@ impl Stats {
         }
         self.built += 1;
     }
+}
+
+#[derive(Default, Debug)]
+struct Census {
+    blas_entries: u64,
+    blas_live: u64,
+    blas_retiring: u64,
+    compacted: u64,
+    slab_free: u64,
+    expand_pooled: u64,
 }
 
 struct Flight {
@@ -527,6 +565,7 @@ impl Engine {
             return;
         };
         let private = crate::host::private_bytes();
+        let c = self.census();
         // Count input at admission, independently of every outcome. Outstanding
         // GPU queries are the only guest items not classifiable at this instant.
         let pending_items = self
@@ -546,9 +585,35 @@ impl Engine {
             missing_blas=s.missing_blas,stale_tlas=s.stale,
             decoded_blas=s.decoded_blas, decoded_tris=s.decoded_tris, decode_rejected=s.decode_rejected, empty_tlas_fallbacks=EMPTY_TLAS_FALLBACKS.load(Relaxed), pending_batches=self.pending.len(), reasons=?s.reasons,
             slab_mb=memory::slab_bytes()>>20, local_bytes=local, non_local_bytes=other, budget_bytes=budget,
-            limit_bytes=memory::limit(self.mem.cap,budget), local_peak_bytes=local_peak,
+            limit_bytes=memory::limit(u64::MAX,budget), local_peak_bytes=local_peak,
+            own_mb=memory::own_local()>>20, cap_mb=self.mem.cap>>20, blas_entries=c.blas_entries, blas_live_mb=c.blas_live>>20,
+            blas_retiring_mb=c.blas_retiring>>20, compacted_mb=c.compacted>>20, slab_free_mb=c.slab_free>>20,
+            tlas_mb=memory::own(Class::Tlas)>>20, scratch_mb=memory::own(Class::Scratch)>>20,
+            decode_mb=memory::own(Class::Expand)>>20, decode_pooled_mb=c.expand_pooled>>20,
+            inst_mb=memory::own(Class::Instances)>>20, table_mb=(memory::own(Class::Table)+memory::own(Class::Report))>>20,
+            host_heap_mb=memory::own(Class::Host)>>20, rt_room_kept_mb=card_room_kept(budget, crate::resource::room_line(budget))>>20,
             non_local_delta=other as i64-self.mem.start[3] as i64,private_commit_delta=private as i64-self.private_start as i64,
             gpu_ms,"native RT submission totals");
+    }
+    /// Where the sidecar's own bytes are, beyond the per-class counts of
+    /// [`memory::own`]: BLASes the title can still name (`entries`), slab
+    /// slices no longer named but still alive (a TLAS's pins, the address
+    /// table, a flight, until the GPU is past them), of the live ones the
+    /// compacted copies, and the slabs' free room.
+    fn census(&self) -> Census {
+        let mut c = Census::default();
+        for e in self.entries.values().filter(|e| !e.top) {
+            c.blas_entries += 1;
+            c.blas_live += e.storage.bytes;
+            if e.compacted {
+                c.compacted += e.storage.bytes;
+            }
+        }
+        let used = memory::slab_used();
+        c.blas_retiring = used.saturating_sub(c.blas_live);
+        c.slab_free = memory::slab_bytes().saturating_sub(used);
+        c.expand_pooled = self.free_expand.iter().map(|b| unsafe { b.GetDesc() }.Width).sum();
+        c
     }
     fn wait(&mut self, n: u64) -> Checked<()> {
         // A null event makes SetEventOnCompletion synchronous (no busy polling).
@@ -593,10 +658,8 @@ impl Engine {
             };
             let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
             self.stats.gpu_ticks += u64_at(8).saturating_sub(u64_at(0));
-            if let Some(buf) = f.expand
-                && self.free_expand.len() < 4
-            {
-                self.free_expand.push(buf);
+            if let Some(buf) = f.expand {
+                pool_expand(&mut self.free_expand, buf);
             }
             for (p, rb) in f.dumps {
                 p.write(rb.map(|r| {
@@ -979,6 +1042,7 @@ impl Engine {
                         D3D12_HEAP_TYPE_READBACK,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_FLAG_NONE,
+                        memory::Class::Host,
                     ) else {
                         continue;
                     };
@@ -1064,6 +1128,7 @@ impl Engine {
             update_scratch,
             full_size,
             consecutive_refits,
+            compacted: false,
             compact_size: AtomicU64::new(0),
             ready: AtomicBool::new(false),
             deps: Mutex::new(None),
@@ -1094,6 +1159,7 @@ impl Engine {
             D3D12_HEAP_TYPE_DEFAULT,
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            memory::Class::Instances,
         ) {
             Ok(buf) => Ok(buf),
             Err(_) if want > need => self.mem.buffer(
@@ -1101,6 +1167,7 @@ impl Engine {
                 D3D12_HEAP_TYPE_DEFAULT,
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                memory::Class::Instances,
             ),
             Err(why) => Err(why),
         }
@@ -1119,6 +1186,7 @@ impl Engine {
                 D3D12_HEAP_TYPE_DEFAULT,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                memory::Class::Scratch,
             ) {
                 Ok(buf) => (want, buf),
                 Err(_) if want > aligned => (
@@ -1128,6 +1196,7 @@ impl Engine {
                         D3D12_HEAP_TYPE_DEFAULT,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        memory::Class::Scratch,
                     )?,
                 ),
                 Err(why) => return Err(why),
@@ -1207,10 +1276,14 @@ impl Engine {
     }
 
     fn take_expand(&mut self, need: u64) -> Checked<ID3D12Resource> {
-        if let Some(i) = self
+        // The smallest that fits (the pool keeps big ones for big batches).
+        if let Some((i, _)) = self
             .free_expand
             .iter()
-            .position(|b| unsafe { b.GetDesc() }.Width >= need)
+            .map(|b| unsafe { b.GetDesc() }.Width)
+            .enumerate()
+            .filter(|&(_, w)| w >= need)
+            .min_by_key(|&(_, w)| w)
         {
             return Ok(self.free_expand.swap_remove(i));
         }
@@ -1219,6 +1292,7 @@ impl Engine {
             D3D12_HEAP_TYPE_DEFAULT,
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            memory::Class::Expand,
         )
     }
 
@@ -1539,7 +1613,7 @@ impl Engine {
         }
         // Always allocates a fresh non-overlapping slice/buffer (including when dst == src,
         // because `s` remains alive through `f.sources` until `f.fence` completes).
-        let e = self.result(
+        let mut e = self.result(
             n,
             s.top,
             s.flags,
@@ -1548,6 +1622,9 @@ impl Engine {
             s.update_scratch,
             s.consecutive_refits,
         )?;
+        if let Some(m) = Arc::get_mut(&mut e) {
+            m.compacted = true;
+        }
         if s.top {
             // Snapshot the source TLAS's exact current BLAS pins into `e`'s own PinSlot
             // so future in-place rebuilds of `s` cannot release BLASes referenced by `e`.

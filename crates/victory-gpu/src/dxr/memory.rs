@@ -11,26 +11,115 @@ use windows::core::Interface;
 const MIB: u64 = 1 << 20;
 const SLAB: u64 = 64 * MIB;
 static SLAB_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Bytes of the slabs handed out as BLAS slices (live or retiring).
+static SLAB_USED: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn slab_bytes() -> u64 {
     SLAB_BYTES.load(Ordering::Relaxed)
 }
+pub(super) fn slab_used() -> u64 {
+    SLAB_USED.load(Ordering::Relaxed)
+}
 
+/// What the upload budget (`crate::host::upload_vram_ceiling`) keeps for
+/// slabs not made yet: [`room_target`] less the slabs' bytes.
 pub(crate) fn slab_headroom() -> u64 {
     if !super::requested() {
         return 0;
     }
-    static TARGET: OnceLock<u64> = OnceLock::new();
-    TARGET
-        .get_or_init(|| {
-            std::env::var("VICTORY_CARD_ROOM_FOR_DXR_MB")
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok()?.checked_mul(MIB))
-                .unwrap_or(1024 * MIB)
-        })
-        .saturating_sub(slab_bytes())
+    room_target().saturating_sub(slab_bytes())
 }
 
+/// What a sidecar buffer is for, for its own-bytes census ([`own`]). Every
+/// [`Memory::buffer`] is counted under one from creation until the D3D
+/// resource is destroyed (the last COM reference: a flight, a pool, a pin,
+/// a descriptor), by a destruction callback.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Class {
+    /// 64 MiB BLAS slabs (and an oversized BLAS's own).
+    Slab,
+    /// One committed buffer per TLAS.
+    Tlas,
+    Scratch,
+    /// The decode pass's index output.
+    Expand,
+    /// Patched instance descriptors.
+    Instances,
+    /// The BLAS address table the patcher reads.
+    Table,
+    /// Postbuild/report buffers.
+    Report,
+    /// Upload and readback heaps (the PC's memory on a discrete card).
+    Host,
+}
+const CLASSES: usize = 8;
+static OWN: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+
+pub(crate) fn own(class: Class) -> u64 {
+    OWN[class as usize].load(Ordering::Relaxed)
+}
+/// The sidecar's own bytes in the card's memory (every class but [`Class::Host`]).
+pub(crate) fn own_local() -> u64 {
+    OWN[..Class::Host as usize].iter().map(|n| n.load(Ordering::Relaxed)).sum()
+}
+
+struct Counted(Class, u64);
+impl Drop for Counted {
+    fn drop(&mut self) {
+        OWN[self.0 as usize].fetch_sub(self.1, Ordering::Relaxed);
+    }
+}
+/// Counts `bytes` of `r` under `class` until `r` is destroyed. (If the
+/// callback cannot be registered the guard drops at once: not counted.)
+fn count(r: &ID3D12Resource, class: Class, bytes: u64) {
+    OWN[class as usize].fetch_add(bytes, Ordering::Relaxed);
+    let _ = keep_on_resource(r, Counted(class, bytes));
+}
+
+/// The cap of the running sidecar (0: none), for [`card_room_kept`].
+static CAP: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes the sidecar may hold in all before the texture queue stops for
+/// it: `VICTORY_CARD_ROOM_FOR_DXR_MB` (1,024; 0: nothing kept).
+fn room_target() -> u64 {
+    static TARGET: OnceLock<u64> = OnceLock::new();
+    *TARGET.get_or_init(|| {
+        std::env::var("VICTORY_CARD_ROOM_FOR_DXR_MB")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map_or(1024 * MIB, |mb| mb.min(16384) * MIB)
+    })
+}
+
+/// What the texture queue's room test (`crate::resource::room`) counts as
+/// used for native RT, with the queue's `line` for a `budget`: the part of
+/// the line above the sidecar's process-wide limit ([`limit`] without a cap:
+/// past it every new BLAS is refused, "LOCAL peak guard"), plus what of
+/// [`room_target`] the sidecar does not hold yet (all its own card bytes,
+/// not only slabs). 0 without a sidecar.
+///
+/// Measured on an RTX 4090 (city, standing, 24.36 GB budget): the queue
+/// filled the card to its line exactly as without RT (9.9 to 21.9 GB in use
+/// over six minutes), up to the sidecar's limit, and from then on tens of
+/// thousands of BLAS builds were refused and frames traced the empty TLAS,
+/// while the sidecar itself held 1.5 GB of slabs.
+pub(crate) fn card_room_kept(budget: u64, line: u64) -> u64 {
+    if CAP.load(Ordering::Relaxed) == 0 {
+        return 0;
+    }
+    kept_for(line, limit(u64::MAX, budget), room_target(), own_local())
+}
+pub(super) fn kept_for(line: u64, limit: u64, target: u64, own: u64) -> u64 {
+    if target == 0 {
+        return 0;
+    }
+    line.saturating_sub(limit) + target.min(limit / 4).saturating_sub(own)
+}
+
+/// The budget less a tenth (at least 1 GiB), or `cap` if smaller. The
+/// sidecar's guard ([`Budget::reserve`]) takes the first as the line for the
+/// whole process's use of the card and `cap` (`VICTORY_DXR_VRAM_CAP_MB`)
+/// as the line for the sidecar's own bytes ([`own_local`]).
 pub(super) fn limit(cap: u64, budget: u64) -> u64 {
     cap.min(budget.saturating_sub((budget / 10).max(1024 * MIB)))
 }
@@ -121,12 +210,30 @@ impl Budget {
             }),
         })
     }
+    /// Admits `charge` new bytes on the card while the whole process stays
+    /// under the budget less a tenth (at least 1 GiB): "LOCAL peak guard".
+    /// (The title-buffer host copies DXR reads, `shadow::dxr_input`.)
     pub(crate) fn reserve(&self, charge: u64) -> Checked<Reservation<'_>> {
+        self.admit(charge, false)
+    }
+    /// As [`Self::reserve`], and the sidecar's own card bytes ([`own_local`])
+    /// stay under `VICTORY_DXR_VRAM_CAP_MB`: "sidecar VRAM cap".
+    ///
+    /// (The cap used to bound the whole process: on a 24 GB card the title
+    /// and its texture queue pass 12.8 GB on their own, and from then on
+    /// every BLAS was refused although the card had room.)
+    pub(super) fn reserve_own(&self, charge: u64) -> Checked<Reservation<'_>> {
+        self.admit(charge, true)
+    }
+    fn admit(&self, charge: u64, own: bool) -> Checked<Reservation<'_>> {
         let mut l = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
         let [budget, used, ..] = groups(&self.adapter)?;
         let pending = l.observed(used);
-        if used.saturating_add(pending).saturating_add(charge) > limit(self.cap, budget) {
+        if used.saturating_add(pending).saturating_add(charge) > limit(u64::MAX, budget) {
             return Err("LOCAL peak guard");
+        }
+        if own && own_local().saturating_add(charge) > self.cap {
+            return Err("sidecar VRAM cap");
         }
         Ok(Reservation {
             budget: self,
@@ -189,6 +296,7 @@ impl Memory {
                 .ok_or("invalid VICTORY_DXR_VRAM_CAP_MB")?,
         };
         let start = groups(&adapter)?;
+        CAP.store(cap.max(1), Ordering::Relaxed);
         Ok(Self {
             dev,
             budget: Budget::new(adapter, cap, start[1]),
@@ -204,6 +312,7 @@ impl Memory {
         heap: D3D12_HEAP_TYPE,
         state: D3D12_RESOURCE_STATES,
         flags: D3D12_RESOURCE_FLAGS,
+        class: Class,
     ) -> Checked<ID3D12Resource> {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -230,7 +339,12 @@ impl Memory {
                 .MemoryPoolPreference
                 == D3D12_MEMORY_POOL_L1;
         let charge = if cpu_nonlocal { 0 } else { size };
-        let reservation = self.budget.reserve(charge)?;
+        // (Upload/readback heaps are not the sidecar's card bytes: no cap.)
+        let reservation = if heap == D3D12_HEAP_TYPE_DEFAULT {
+            self.budget.reserve_own(charge)?
+        } else {
+            self.budget.reserve(charge)?
+        };
         let mut r = None;
         let props = D3D12_HEAP_PROPERTIES {
             Type: heap,
@@ -252,6 +366,7 @@ impl Memory {
         .map_err(|_| "CreateCommittedResource")?;
         let r: ID3D12Resource = r.ok_or("null resource")?;
         reservation.finish(&r, true)?;
+        count(&r, if heap == D3D12_HEAP_TYPE_DEFAULT { class } else { Class::Host }, size);
         Ok(r)
     }
 
@@ -268,6 +383,7 @@ impl Memory {
                 D3D12_HEAP_TYPE_DEFAULT,
                 D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                Class::Tlas,
             )?;
             return Ok(Storage {
                 gpu: unsafe { buf.GetGPUVirtualAddress() },
@@ -290,6 +406,7 @@ impl Memory {
             D3D12_HEAP_TYPE_DEFAULT,
             D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            Class::Slab,
         )?;
         let slab = Arc::new(Slab {
             buffer: buf,
@@ -322,6 +439,7 @@ impl Slab {
         } else {
             free[i] = (offset + size, n - size);
         }
+        SLAB_USED.fetch_add(size, Ordering::Relaxed);
         Some(Storage {
             gpu: unsafe { self.buffer.GetGPUVirtualAddress() } + offset,
             buffer: self.buffer.clone(),
@@ -341,6 +459,7 @@ struct Slice {
 }
 impl Drop for Slice {
     fn drop(&mut self) {
+        SLAB_USED.fetch_sub(self.size, Ordering::Relaxed);
         let mut f = self.slab.free.lock().unwrap_or_else(|e| e.into_inner());
         let mut i = f.partition_point(|&(a, _)| a < self.offset);
         f.insert(i, (self.offset, self.size));
@@ -381,5 +500,24 @@ mod tests {
         drop(b);
         assert_eq!(l.observed(1400), 0);
         assert_eq!(l.peak, 1536);
+    }
+
+    #[test]
+    fn dxr_texture_room_leaves_the_sidecar_its_share() {
+        const GIB: u64 = 1 << 30;
+        // An RTX 4090: budget 24.36 GB; a texture line of 95 %, sidecar limit 90 %.
+        let budget = 24_359_215_104;
+        let line = budget - budget / 20;
+        let l = limit(u64::MAX, budget);
+        assert_eq!(l, budget - budget / 10);
+        // Nothing held yet: the gap between the lines plus the whole target.
+        assert_eq!(kept_for(line, l, 2 * GIB, 0), line - l + 2 * GIB);
+        // What the sidecar holds comes off the target, not off the gap.
+        assert_eq!(kept_for(line, l, 2 * GIB, GIB / 2), line - l + 3 * GIB / 2);
+        assert_eq!(kept_for(line, l, 2 * GIB, 5 * GIB), line - l);
+        // 0: as before.
+        assert_eq!(kept_for(line, l, 0, 0), 0);
+        // A small card: never more than a quarter of the limit for the target.
+        assert_eq!(kept_for(line / 4, l / 4, 8 * GIB, 0), line / 4 - l / 4 + l / 16);
     }
 }

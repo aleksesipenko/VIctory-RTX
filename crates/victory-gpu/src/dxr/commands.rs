@@ -1,4 +1,4 @@
-use super::{Entry, capture::Checked, memory::Memory};
+use super::{Entry, capture::Checked, memory, memory::Memory};
 use crate::host::{compile, transition};
 use std::sync::{Arc, OnceLock};
 use std::collections::HashMap;
@@ -88,6 +88,7 @@ pub(super) fn upload(mem: &mut Memory, data: &[u8]) -> Checked<ID3D12Resource> {
         D3D12_HEAP_TYPE_UPLOAD,
         D3D12_RESOURCE_STATE_GENERIC_READ,
         D3D12_RESOURCE_FLAG_NONE,
+        memory::Class::Host,
     )?;
     write_upload(&r, data)?;
     Ok(r)
@@ -167,6 +168,7 @@ impl Table {
                 D3D12_HEAP_TYPE_DEFAULT,
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_FLAG_NONE,
+                memory::Class::Table,
             ) {
                 Ok(buf) => buf,
                 Err(why) => {
@@ -321,12 +323,14 @@ impl Commands {
             D3D12_HEAP_TYPE_DEFAULT,
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            memory::Class::Report,
         )?;
         let read = mem.buffer(
             capacity,
             D3D12_HEAP_TYPE_READBACK,
             D3D12_RESOURCE_STATE_COPY_DEST,
             D3D12_RESOURCE_FLAG_NONE,
+            memory::Class::Host,
         )?;
         let zero = upload(mem, &vec![0; capacity as usize])?;
         // SAFETY: direct command list with matching allocator, closed for reset below.
