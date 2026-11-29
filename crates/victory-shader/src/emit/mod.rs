@@ -178,7 +178,7 @@ fn rt_filter() -> &'static [String] {
 }
 
 fn rt_selected(c: &Container) -> bool {
-    if !native_rt() {
+    if !native_rt() || RT_OFF.get() {
         return false;
     }
     let filter = rt_filter();
@@ -610,8 +610,49 @@ pub(super) fn firstlane_own_here() -> bool {
     FIRSTLANE_OWN_HERE.get()
 }
 
+thread_local! {
+    /// [`emit`]'s try of a trace program as with `VICTORY_NATIVE_RT` unset
+    /// ([`rt_selected`] false).
+    static RT_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Emits a program whose earlier stages already ran.
+///
+/// Opt-in hardware DXR: a trace program the RT translation refuses is
+/// translated as with the switch off, so that turning it on never drops a
+/// program the default translates (on an RTX 4090 with RT on,
+/// `shadowmask:CS_TraceShadowRays_Fullres` #4e816e1ef600ddcf failed to
+/// translate and its dispatches were dropped). Not reached with the switch
+/// off.
 pub fn emit(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    let first = emit_rt(c, native, p, st, io, res);
+    if matches!(first, Err(ShaderError::Unsupported { .. })) && !res.bvh.is_empty() && rt_selected(c) {
+        let before = RT_OFF.replace(true);
+        let again = emit_rt(c, native, p, st, io, res);
+        RT_OFF.set(before);
+        if again.is_ok() {
+            if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                eprintln!(
+                    "RayQuery: the RT translation failed ({}); translated as with RT off [hash={}]",
+                    first.as_ref().err().map(ToString::to_string).unwrap_or_default(),
+                    &blake3::hash(c.bytes).to_hex()[..16]
+                );
+            }
+            return again;
+        }
+    }
+    first
+}
+
+/// [`emit`], as the switches say.
+fn emit_rt(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
