@@ -4658,7 +4658,6 @@ pub(crate) mod awake;
 mod card_steps;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
-#[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
 mod send;
@@ -10825,7 +10824,6 @@ struct Presenter {
     /// resizes; and whether presents still ask for it (a refused one turns it off).
     tearing: bool,
     presents_tearing: bool,
-    #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
 }
 
@@ -10913,7 +10911,6 @@ impl Meter {
     }
 
     /// Whether the next frame counted makes the frame-rate line.
-    #[cfg(feature = "diagnostics")]
     fn line_due(&self) -> bool {
         self.since.elapsed() >= std::time::Duration::from_secs(1)
     }
@@ -11625,7 +11622,6 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
-            #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
@@ -11707,7 +11703,6 @@ impl Host {
                 crate::streamline::present_ends(presenting);
             }
             showing.next("the frame meter");
-            #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
             p.meter.frame(p.hwnd);
             showing.end();
@@ -11809,7 +11804,6 @@ impl Host {
                 composer: None,
                 tearing,
                 presents_tearing: tearing,
-                #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
             })
         }

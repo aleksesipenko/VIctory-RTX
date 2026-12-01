@@ -115,6 +115,16 @@ fn lowered_counted(
     host_wave: u32,
     counted: bool,
 ) -> Result<HostShader, ShaderError> {
+    lowered_with_wave_size(native, p, wide, host_wave, counted).map(|(shader, _)| shader)
+}
+
+fn lowered_with_wave_size(
+    native: &NativeProgram,
+    p: &ir::Program,
+    wide: &HashSet<usize>,
+    host_wave: u32,
+    counted: bool,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
     let st = structure::structure_wide(p, wide).expect("structure");
     let res = resource::track(p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(p, native).expect("io::raise");
@@ -132,7 +142,7 @@ fn lowered_counted(
     }, counted);
     lower::TEST_HOST_WAVE.set(was);
     let lowered = lowered?;
-    Ok(HostShader {
+    let shader = HostShader {
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -142,7 +152,45 @@ fn lowered_counted(
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
-    })
+    };
+    Ok((shader, lowered.wave_size))
+}
+
+#[test]
+fn a_first_lane_read_on_its_own_uses_both_halves() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for masked in [false, true] {
+        let mut words = vec![0x4A06_0081]; // v_add_nc_u32 v3, 1, v0
+        if masked {
+            words.extend_from_slice(&[
+                0x7D86_0000, // v_cmp_le_u32 vcc, s0, v0
+                0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            ]);
+        }
+        words.push(0x7E0C_0503); // v_readfirstlane_b32 s6, v3
+        if masked {
+            words.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
+        }
+        words.extend_from_slice(&[
+            0x7E04_0206, // v_mov_b32 v2, s6
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0x38 << 26 | 0x1C << 18 | 1 << 12,
+            0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+        ]);
+        let native = native(&words);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        assert!(p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "v_readfirstlane_b32"));
+        let (shader, wave_size) =
+            lowered_with_wave_size(&native, &p, &HashSet::new(), 32, false).expect("lower");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+        }
+        let first = if masked { 40 } else { 0 };
+        if let Some(out) = whole_uav(&shader, [first, 0], 64) {
+            assert_eq!(out, vec![first + 1; 64], "masked {masked}");
+        }
+        assert_eq!(wave_size, Some(32));
+    }
 }
 
 #[test]
@@ -586,6 +634,11 @@ fn a_wave_or_inside(skip: u32, name: &str) {
 /// Runs `shader` on the hardware device with the root constants `s0`, `s1` and gives dword 0
 /// of the UAV; None (and a line) without a device that takes it.
 fn on_the_card(shader: &HostShader, constants: [u32; 2]) -> Option<u32> {
+    whole_uav(shader, constants, 1).map(|v| v[0])
+}
+
+/// [`on_the_card`] with a UAV of `dwords` dwords, giving all of them.
+fn whole_uav(shader: &HostShader, constants: [u32; 2], dwords: u32) -> Option<Vec<u32>> {
     let Ok(host) = Host::new(false) else {
         eprintln!("no SM 6.6 hardware device; not run");
         return None;
@@ -606,13 +659,13 @@ fn on_the_card(shader: &HostShader, constants: [u32; 2]) -> Option<u32> {
             &pso,
             &Dispatch {
                 roots: vec![(0, Root::Constants(ud))],
-                views: &[View::RawUav(1)],
+                views: &[View::RawUav(dwords)],
                 samplers: &[],
                 groups: [1, 1, 1],
             },
         )
         .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
-    Some(out[0][0])
+    Some(out[0][..dwords as usize].to_vec())
 }
 
 /// A 32-lane console wave. A register holds a lane mask on one path (the lanes below s0)

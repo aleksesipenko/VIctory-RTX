@@ -524,6 +524,33 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     Some(texture.clone())
 }
 
+/// Gives a pending block-compressed SRV the same neutral sample as a deferred
+/// upload. Zero-filled samples can appear green in a material that decodes
+/// centered chroma. Other view formats retain their typed nulls.
+fn streaming_fallback(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    let format = match view {
+        View::Shader(_, Some(desc)) => DXGI_FORMAT(desc[0] as i32),
+        View::Placed(false, resource, desc) if resource[0] != 1 => DXGI_FORMAT(desc[0] as i32),
+        _ => DXGI_FORMAT_UNKNOWN,
+    };
+    match format {
+        DXGI_FORMAT_BC1_UNORM
+        | DXGI_FORMAT_BC1_UNORM_SRGB
+        | DXGI_FORMAT_BC2_UNORM
+        | DXGI_FORMAT_BC2_UNORM_SRGB
+        | DXGI_FORMAT_BC3_UNORM
+        | DXGI_FORMAT_BC3_UNORM_SRGB
+        | DXGI_FORMAT_BC4_UNORM
+        | DXGI_FORMAT_BC5_UNORM
+        | DXGI_FORMAT_BC7_UNORM
+        | DXGI_FORMAT_BC7_UNORM_SRGB => neutral_for(view, at),
+        _ => {
+            null_for(view, at);
+            None
+        }
+    }
+}
+
 static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 
 /// Deferred slot flips recorded into an open or not-yet-submitted command
@@ -3492,8 +3519,8 @@ impl HostHeap {
         }
     }
 
-    /// Makes host slot `index` null again, as it is before its view is
-    /// made: a null view of the kind it held. Under its lock ([`Made`]).
+    /// Drops the made view and publishes a fallback of its kind. Under its
+    /// lock ([`Made`]).
     fn unmake(&self, index: u32) {
         self.quick_is(index, 0);
         let Some(key) = self.made.get(index) else {
@@ -3503,14 +3530,18 @@ impl HostHeap {
         if key == 0 {
             return;
         }
-        match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => null_for(&view, self.at(index)),
-            None => null_view(self.at(index)),
-        }
+        let at = self.at(index);
+        let kept = match view_at(key as u32, (key >> 32) as u32) {
+            Some(view) => streaming_fallback(&view, at),
+            None => {
+                null_view(at);
+                None
+            }
+        };
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
-        self.keep(index, None);
+        self.keep(index, kept);
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
@@ -4644,23 +4675,30 @@ impl HostHeap {
             }
             #[cfg(feature = "diagnostics")]
             if !self.sampler && is_texture_view(&view) {
-                note_before(index, shown, if later { "null, waits" } else { "at once" });
+                note_before(index, shown, if later { "fallback, waits" } else { "at once" });
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            let kept = if later {
+            let made = if later {
                 None
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
-            if kept.is_none() && !self.sampler {
-                null_for(&view, self.at(index));
-            }
-            if kept.is_some() || !self.sampler {
+            let has_view = made.is_some();
+            let kept = match made {
+                Some(kept) => kept,
+                None if self.sampler => None,
+                None if waiting.is_some() => streaming_fallback(&view, self.at(index)),
+                None => {
+                    null_for(&view, self.at(index));
+                    None
+                }
+            };
+            if has_view || !self.sampler {
                 self.put(index);
             }
-            self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
+            self.twin_made(index, has_view && twinned(&view));
+            self.keep(index, kept);
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
@@ -6379,6 +6417,31 @@ mod tests {
             assert!(neutral_for(&view(8), at).is_none());
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    #[test]
+    fn invalidated_compressed_texture_slots_keep_a_neutral_stand_in() {
+        let Some(host) = host() else { return };
+        let heap = HostHeap::new(false, 4).expect("a descriptor heap");
+        let fallback = neutral().expect("the neutral texture");
+        let srv = |format: DXGI_FORMAT, dimension: D3D12_SRV_DIMENSION| {
+            View::Shader(0, Some([format.0 as u32, dimension.0 as u32, 5768, 0, 0, 1, 0, 1, 0, 0]))
+        };
+        for (view, expected) in [
+            (srv(DXGI_FORMAT_BC3_UNORM, D3D12_SRV_DIMENSION_TEXTURE2D), Some(fallback)),
+            (srv(DXGI_FORMAT_BC5_UNORM, D3D12_SRV_DIMENSION_TEXTURE2DARRAY), Some(fallback)),
+            (srv(DXGI_FORMAT_R8G8B8A8_UINT, D3D12_SRV_DIMENSION_TEXTURE2D), None),
+        ] {
+            let [record, generation] = super::super::words_for(view);
+            let key = u64::from(record) | (u64::from(generation) << 32);
+            let _slot = heap.made.lock(1);
+            heap.made.set(1, key);
+            heap.unmake(1);
+            assert!(heap.shows_none(1));
+            assert_eq!(heap.kept_in(1).as_ref(), expected);
+        }
+        // SAFETY: a plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
     /// Memory past the levels a slot's view shows is not its texture's.

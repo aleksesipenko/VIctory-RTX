@@ -186,7 +186,7 @@ pub fn run(
                     mode.name()
                 );
                 let profile = if ultrawide { "ultrawide" } else { "1440p" };
-                cfg.cache_subdir(&format!("images/native-{profile}-upscaler-{}-sdr", mode.name()))?
+                cfg.cache_subdir(&format!("images/native-{profile}-ui2-upscaler-{}-sdr", mode.name()))?
             }
             other => {
                 if let Some((_, Err(e))) = other {
@@ -194,11 +194,11 @@ pub fn run(
                 }
                 println!("display        {width}x{} SDR, scene {w}x{h}", native_1440p::HEIGHT);
                 cfg.cache_subdir(if ultrawide {
-                    "images/native-ultrawide-sdr"
+                    "images/native-ultrawide-ui2-sdr"
                 } else if render_1080p {
-                    "images/1080p-to-1440p-sdr"
+                    "images/1080p-to-1440p-ui2-sdr"
                 } else {
-                    "images/native-1440p-sdr"
+                    "images/native-1440p-ui2-sdr"
                 })?
             }
         }
@@ -357,7 +357,9 @@ pub fn run(
         return Ok(());
     }
     victory_loader::report_crashes();
+    victory_loader::on_crash(victory_hle::modules::gameinput::on_crash_reset);
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    victory_hle::modules::gameinput::configure(cfg.input.clone());
     victory_hle::runtime::use_console_timers();
     #[cfg(windows)]
     settings_dump(image.base(), image.info().size_of_image as usize);
@@ -376,9 +378,9 @@ pub fn run(
     }));
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
-    let code = main
-        .join()
-        .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    let joined = main.join();
+    victory_hle::modules::gameinput::shutdown();
+    let code = joined.map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(())
 }
