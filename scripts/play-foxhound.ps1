@@ -5,6 +5,8 @@
 #   .\scripts\play-foxhound.ps1 -Exe ... -Dlss off            the title's own upscaling, no DLSS
 #   .\scripts\play-foxhound.ps1 -Exe ... -Dlss balanced -FrameGen
 #   .\scripts\play-foxhound.ps1 -Exe ... -SeriesS             Series S profile (1280x720 inside, faster, softer)
+#   .\scripts\play-foxhound.ps1 -Exe ... -RayTracing          hardware DXR 1.1 ray tracing on RT cores (opt-in)
+#   .\scripts\play-foxhound.ps1 -Exe ... -PureRT              hardware DXR 1.1 with all screen-space ambient stand-ins off
 #   .\scripts\play-foxhound.ps1 -Exe ... -Build diag          diagnostics build (slower; captures, timelines)
 #   .\scripts\play-foxhound.ps1 -Exe ... -More @{VICTORY_AMBIENT_SPECULAR='0'}   add or override switches
 #   .\scripts\play-foxhound.ps1 -Exe ... -PrepareOnly         translate shaders and compile pipelines, do not start
@@ -31,6 +33,11 @@ param(
     [switch]$FrameGen,
     # Frames begin every 1/Fps s whatever the title asks (it asks 1/30); the frame time is the layer's limit.
     [ValidateRange(1, 1000)][int]$Fps = 0,
+    # Hardware DXR 1.1 ray tracing on the card's RT cores (docs/ray-tracing-rt-cores.md).
+    # Disables VICTORY_AMBIENT_SPECULAR so the 160x90 depth stand-in does not overwrite real RT reflections.
+    [switch]$RayTracing,
+    # Hardware DXR 1.1 ray tracing with all screen-space ambient stand-ins disabled (VICTORY_AMBIENT=0).
+    [switch]$PureRT,
     [switch]$PrepareOnly,
     [switch]$NoPrepare,
     [hashtable]$More = @{}
@@ -89,6 +96,17 @@ if ($Dlss -ne 'off') {
     }
 }
 if ($Fps -gt 0) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $Fps) }
+if ($RayTracing -or $PureRT) {
+    $settings.VICTORY_NATIVE_RT = '1'
+    $settings.VICTORY_NATIVE_RT_DECODE = '1'
+    $settings.VICTORY_NATIVE_RT_NORMALS = '1'
+    $settings.VICTORY_NATIVE_RT_FACE = 'decode+plain'
+    $settings.VICTORY_AMBIENT_SPECULAR = '0'
+}
+if ($PureRT) {
+    $settings.VICTORY_AMBIENT = '0'
+    $settings.VICTORY_AMBIENT_AIR = '0'
+}
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 

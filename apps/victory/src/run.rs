@@ -264,6 +264,18 @@ pub fn run(
     });
     println!("console        {}", victory_hle::console::current().name());
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
+    // Opt-in native RT (`VICTORY_NATIVE_RT=1`, aleksesipenko/VIctory-RTX
+    // 32a6462): the title's structure builder is wrapped so its builds are
+    // mirrored as host DXR acceleration structures (`victory_gpu::dxr`).
+    #[cfg(windows)]
+    if victory_hle::modules::bvh_builder::requested() {
+        use victory_hle::modules::bvh_builder;
+        let (_, builder) = dlls
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(bvh_builder::DLL))
+            .context("VICTORY_NATIVE_RT=1 requires the title's XboxBvhBuilder.dll")?;
+        bvh_builder::install(builder)?;
+    }
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
         let path = victory_loader::file_in(title_dir, name).unwrap_or_else(|| title_dir.join(name));
@@ -304,6 +316,9 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // (opt-in native RT: the builder's wrapped exports, once installed above)
+    #[cfg(windows)]
+    let with_dlls = victory_hle::modules::bvh_builder::Interpose { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",

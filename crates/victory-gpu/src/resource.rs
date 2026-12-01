@@ -1907,9 +1907,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
+        // So is what is kept for native RT ([`crate::dxr::card_room_kept`]:
+        // none without it).
         Some([budget, used, ..]) => {
-            let credited = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < room_line(budget);
+            let line = room_line(budget);
+            let credited = used.saturating_sub(crate::pool::texture_room())
+                + crate::shadow::card_room_kept()
+                + targets_room_kept()
+                + crate::dxr::card_room_kept(budget, line)
+                < line;
             // The card's memory in use as the system counts it, with what
             // lies free in texture blocks (`VICTORY_ROOM_REAL`, on by default;
             // `=0` as before). The room above takes that free space for room,
@@ -2048,15 +2054,16 @@ fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
 
 /// What [`room`] weighs now, in MB, for the log: the card's budget, its
 /// use, the free part of the texture blocks, what is kept for card copies
-/// of title buffers and for render targets, and the line. `None` without
+/// of title buffers, for render targets and for native RT, and the line. `None` without
 /// the system's numbers, or under `VICTORY_TEXTURE_BUDGET_MB` (which
 /// weighs the textures' own bytes instead).
 #[cfg(windows)]
-pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 6]> {
+pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 7]> {
     if std::env::var_os("VICTORY_TEXTURE_BUDGET_MB").is_some() {
         return None;
     }
     let [budget, used, ..] = memory?;
+    let line = room_line(budget);
     Some(
         [
             budget,
@@ -2064,7 +2071,8 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 6]> {
             crate::pool::texture_room(),
             crate::shadow::card_room_kept(),
             targets_room_kept(),
-            room_line(budget),
+            crate::dxr::card_room_kept(budget, line),
+            line,
         ]
         .map(|bytes| bytes >> 20),
     )

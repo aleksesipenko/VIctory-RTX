@@ -96,7 +96,12 @@ mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
+mod ray_query;
+mod rayquery_lift;
+#[cfg(all(test, windows))]
+mod rayquery_tests;
 mod rect;
+pub mod rt_replay;
 mod sampler;
 mod shader;
 mod threading;
@@ -124,9 +129,128 @@ pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_HIT_NORMALS, SLOT_HIT_TABLES, HIT_NORMAL_NONE, SLOT_TLAS_0, SLOT_TLAS_1, SLOT_TLAS_2, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_BVH_EMPTY, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
+
+/// Opt-in hardware ray tracing (DXR 1.1 inline `RayQuery` on RT cores):
+/// `VICTORY_NATIVE_RT=1`, the same switch as the GPU sidecar
+/// (`victory_gpu::dxr::requested`). Off by default: with it unset no program
+/// is lifted and every translation is the one without it. Ported from
+/// aleksesipenko/VIctory-RTX (6bfcaee, 16d0f76, c695a0f; GPL-3.0), whose ray
+/// loop policy is adapted from maren-halv/VIctory-DXR @ cd87189 (GPL-3.0).
+pub fn native_rt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_RT").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`root_word_given`] for the tests of one thread (unset: off).
+    pub(crate) static ROOT_WORD_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Under native RT, unless the title's structure builder is asked for
+/// (`VICTORY_BVH_BUILDER=1`): a peeled traversal's load of the top level's
+/// root word (proved by the peel, `lower::set_root_loads`) gives 1 while the
+/// host says the title's structures are not built ([`USER_BVH_EMPTY`]). Only
+/// the title's builder programs write that word; without them no peeled ray
+/// query ever started. Programs that are not lifted have no such load.
+pub fn root_word_given() -> bool {
+    #[cfg(test)]
+    return ROOT_WORD_FOR_TESTS.with(std::cell::Cell::get).unwrap_or(false);
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| native_rt() && std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1"))
+    }
+}
+
+/// Lift traversals that keep a guest AnyHit body too (under native RT a traversal left in
+/// software answers "nothing hit" for every ray: the title's own BVH is not built).
+/// `VICTORY_NATIVE_RT_ANYHIT=0` leaves them software.
+fn native_rt_anyhit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_RT_ANYHIT").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_NATIVE_RT_NORMALS=1` (with `VICTORY_NATIVE_RT=1`): a traversal whose hit code
+/// makes the triangle's geometric normal from its vertices is lifted too, the normal read
+/// from the host's table ([`SLOT_HIT_NORMALS`]; `rayquery_lift/normal.rs`). The host must
+/// run with the same switch (`victory_gpu::dxr::normals`). Off: such loops stay software.
+pub fn native_rt_normals() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| native_rt() && std::env::var_os("VICTORY_NATIVE_RT_NORMALS").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_NATIVE_RT_NORMAL_FLIP=1`: the normal those loops are given is turned over
+/// (to tell in the game which way the title's own points).
+fn native_rt_normal_flip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_RT_NORMAL_FLIP").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_NATIVE_RT_TWO_PASS=0`: no two-pass candidate loop.
+fn native_rt_two_pass() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_RT_TWO_PASS").is_none_or(|v| v != "0"))
+}
+
+/// How a front/back-tracking traversal (`FORCE_NON_OPAQUE`, front faces' least
+/// distance kept, back faces committed) is lowered (`VICTORY_NATIVE_RT_FBT_TWOPASS`):
+/// unset, the default: two opaque traces (back faces first, then front faces up to the
+/// back face found), each checked for the face it committed; a lane where either found
+/// the wrong face (an instance with `TRIANGLE_CULL_DISABLE`, which face-cull flags do
+/// not reach) runs the single candidate loop after all. `0`: the single candidate loop
+/// for every lane (every triangle on the ray goes back to the shader). `1`: the two
+/// traces unchecked (the earlier opt-in: wrong on double-sided instances).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FbtMode {
+    Single,
+    Unchecked,
+    Checked,
+}
+
+fn native_rt_fbt_mode() -> FbtMode {
+    static MODE: std::sync::OnceLock<FbtMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_NATIVE_RT_FBT_TWOPASS").as_deref() {
+        Ok("0") => FbtMode::Single,
+        Ok("1") => FbtMode::Unchecked,
+        _ => FbtMode::Checked,
+    })
+}
+
+/// `VICTORY_NATIVE_RT_FILTER=<id>,<id>`: lift only these programs (a substring
+/// of the first 16 hex digits of the container's BLAKE3, or of its DXBC digest).
+fn rt_filter() -> &'static [String] {
+    static FILTER: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    FILTER.get_or_init(|| {
+        std::env::var("VICTORY_NATIVE_RT_FILTER")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect()
+    })
+}
+
+/// Whether the program may be lifted to hardware ray queries (always false
+/// unless [`native_rt`]).
+fn rt_selected(c: &Container) -> bool {
+    if !native_rt() || RT_OFF.with(std::cell::Cell::get) {
+        return false;
+    }
+    let filter = rt_filter();
+    if filter.is_empty() {
+        return true;
+    }
+    let id = blake3::hash(c.bytes).to_hex();
+    let digest: String = c.digest.iter().map(|b| format!("{b:02x}")).collect();
+    filter
+        .iter()
+        .any(|part| id[..16].contains(part) || digest.contains(part))
+}
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -579,6 +703,122 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    let first = emit_rt(c, native, p, st, io, res);
+    // Opt-in hardware DXR: a trace program the RT translation refuses (a wave64 program on a
+    // 32-lane host is kept from the approximate per-half forms there) is translated as with
+    // the switch off, so that turning it on never drops a program the default translates
+    // (`shadowmask:CS_TraceShadowRays_Fullres`, #4e816e1ef600ddcf, did: no lifted loop, and
+    // "no wave32 lowering" without its approximate form). Not reached with the switch off.
+    if matches!(first, Err(ShaderError::Unsupported { .. })) && !res.bvh.is_empty() && rt_selected(c) {
+        RT_OFF.with(|off| off.set(true));
+        let again = emit_rt(c, native, p, st, io, res);
+        RT_OFF.with(|off| off.set(false));
+        if again.is_ok() {
+            if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                eprintln!(
+                    "RayQuery: the RT translation failed ({}); translated as with RT off [hash={}]",
+                    first.as_ref().err().map(ToString::to_string).unwrap_or_default(),
+                    &blake3::hash(c.bytes).to_hex()[..16]
+                );
+            }
+            return again;
+        }
+    }
+    first
+}
+
+/// [`emit`], as the switches say.
+fn emit_rt(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    // Opt-in hardware DXR (`VICTORY_NATIVE_RT=1`): a dispatch prefix peeled
+    // off so the traversal can be lifted; taken only when the result really
+    // uses ray queries (SFI0 bit 20), otherwise the program goes on as always.
+    if rt_selected(c) && !res.bvh.is_empty() {
+        let hash = &blake3::hash(c.bytes).to_hex()[..16];
+        if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            let group = match native.io {
+                crate::native::StageIo::Cs(cs) => cs.threads.iter().product::<u32>(),
+                _ => 0,
+            };
+            lower::set_rt_label(format!("hash={hash} wave64={} group={group}", native.wave64));
+        }
+        // `VICTORY_RT_DUMP=<16 hex>`: the trace program's IR (blocks, edges, GFX10 text), for
+        // reading why the recognizer gives up.
+        if std::env::var("VICTORY_RT_DUMP").is_ok_and(|h| h == hash) {
+            eprintln!("{}", rayquery_lift::dump(p));
+        }
+    }
+    lower::set_root_loads(Vec::new());
+    if rt_selected(c)
+        && let crate::native::StageIo::Cs(cs) = native.io
+        && let Some(q) = rayquery_lift::entry::peel(p, st, res, cs.threads.iter().product(), &|q| {
+            let st = structure::structure(q).ok()?;
+            let res = resource::track(q, &native.layout, native.stage, Some(&st)).ok()?;
+            Some((st, res))
+        })
+    {
+        if std::env::var("VICTORY_RT_DUMP").is_ok_and(|h| h == blake3::hash(c.bytes).to_hex()[..16]) {
+            eprintln!("RT-DUMP peeled\n{}", rayquery_lift::dump(&q));
+        }
+        let again = (|| {
+            let st = structure::structure(&q)?;
+            let io = io::raise(&q, native)?;
+            let res = resource::track(&q, &native.layout, native.stage, Some(&st))?;
+            emit_once(c, native, &q, &st, &io, &res)
+        })();
+        lower::set_root_loads(Vec::new());
+        let rays = uses_ray_queries;
+        if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            let what = match &again {
+                Ok(shader) if rays(shader) => "uses ray queries: taken".to_string(),
+                Ok(_) => "no ray query left: the unpeeled program is translated".to_string(),
+                Err(e) => format!("failed ({e}): the unpeeled program is translated"),
+            };
+            eprintln!(
+                "RayQuery peeled program: {what} [hash={}]",
+                &blake3::hash(c.bytes).to_hex()[..16]
+            );
+        }
+        if let Ok(shader) = again
+            && rays(&shader)
+        {
+            return Ok(shader);
+        }
+    }
+    emit_once(c, native, p, st, io, res)
+}
+
+/// The translation uses ray queries (SFI0 bit 20): a lifted traversal.
+fn uses_ray_queries(shader: &HostShader) -> bool {
+    Container::parse(&shader.dxil).is_ok_and(|c| {
+        c.part(FourCC::SFI0).is_some_and(|part| {
+            part.data
+                .get(..8)
+                .is_some_and(|v| u64::from_le_bytes(v.try_into().unwrap()) & 0x10_0000 != 0)
+        })
+    })
+}
+
+thread_local! {
+    /// [`emit`]'s try of a trace program as with `VICTORY_NATIVE_RT` unset ([`rt_selected`] false).
+    static RT_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// One try of [`emit`] (the whole translation when native RT is off).
+fn emit_once(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
@@ -617,7 +857,8 @@ pub fn emit(
         // the same way last of all, each half-wave giving its own results
         // (approximate: a tile-wide result becomes two half-tile ones);
         // `VICTORY_WAVE_LOCAL=idiom` refuses those instead.
-        let strict = std::env::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom");
+        let strict = (!res.bvh.is_empty() && rt_selected(c))
+            || std::env::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom");
         let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
             Ok(()) => true,
             Err((offset, what)) => {
@@ -808,13 +1049,13 @@ pub fn emit(
             }
         }
     }
-    // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
-    // trace programs): right once the wave takes that skip together ([`widen`]; the
-    // lowering has named the skipped blocks).
+    // SCC of a mask operation joined with a scalar test behind a per-lane skip, or a mask
+    // holding lanes outside EXEC read as data (the 32-lane trace programs): right once the
+    // wave takes that skip together ([`widen`]; the lowering has named the skipped blocks).
     let original = match original {
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs
-                && what == lower::LANE_MASK
+                && matches!(what, lower::LANE_MASK | lower::MASK_ELSEWHERE)
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
             let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, false);
@@ -1016,12 +1257,67 @@ fn emit_program(
     if loops.is_empty() {
         return first;
     }
+    // Opt-in hardware DXR (`VICTORY_NATIVE_RT=1` only): a traversal the translation lifted is
+    // no loop of the output (a per-lane ray query stands in its place), so its branches need
+    // no host-wave form. When every branch this form would take wave-wide lies in such a
+    // traversal, the lifted translation is given; otherwise the form is tried with the other
+    // loops' branches only, and given if it still lifts (the recognizer refuses a lift inside
+    // a loop whose branches are taken wave-wide). Failing that, the form as always (with the
+    // traversals in software).
+    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+    if let Ok((shader, _)) = &first
+        && !res.bvh.is_empty()
+        && rt_selected(c)
+        && uses_ray_queries(shader)
+    {
+        let lifted = lower::lifted_blocks();
+        let outside: std::collections::HashSet<usize> =
+            loops.iter().copied().filter(|b| !lifted.contains(b)).collect();
+        if outside.is_empty() {
+            if why {
+                eprintln!(
+                    "WAVE-LOOPS left out: its {} loop branches are all in lifted traversals",
+                    loops.len()
+                );
+            }
+            return first;
+        }
+        let needs = lower::take_needs();
+        let again = structure::structure_wide_host(p, &st.wide, &outside).and_then(|st| {
+            let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+            emit_program_plain(c, native, p, &st, io, &res)
+        });
+        match again {
+            Ok((shader, Some(w))) if w <= *wave && w <= lower::host_max_wave() && uses_ray_queries(&shader) => {
+                if why {
+                    eprintln!(
+                        "WAVE-LOOPS {} loop branches outside the lifted traversals taken by each host wave together",
+                        outside.len()
+                    );
+                }
+                lower::take_needs();
+                return Ok((shader, Some(w)));
+            }
+            other => {
+                if why {
+                    let what = match &other {
+                        Ok((s, w)) => format!("wave {w:?}, ray queries {}", uses_ray_queries(s)),
+                        Err(e) => e.to_string(),
+                    };
+                    eprintln!(
+                        "WAVE-LOOPS with the {} loop branches outside the lifted traversals not taken: {what}",
+                        outside.len()
+                    );
+                }
+                lower::set_needs(needs);
+            }
+        }
+    }
     let needs = lower::take_needs();
     let again = structure::structure_wide_host(p, &st.wide, &loops).and_then(|st| {
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         emit_program_plain(c, native, p, &st, io, &res)
     });
-    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
     match again {
         // A host-loop retry that still needs wave64 on a wave32 host did
         // not solve the original lowering failure. Preserve the original
@@ -1126,7 +1422,7 @@ fn emit_program_plain(
         }
         _ => EarlyDepth::NotAsked,
     };
-    let l = lower::lower(&lower::Parts {
+    let parts = lower::Parts {
         native,
         p,
         st,
@@ -1136,7 +1432,24 @@ fn emit_program_plain(
         outputs,
         prims,
         mesh_stride,
-    })?;
+    };
+    // (opt-in hardware DXR only: `rt_selected` is false unless `VICTORY_NATIVE_RT=1`)
+    let l = if !res.bvh.is_empty() && native.stage == HwStage::Cs && rt_selected(c) {
+        if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            let group = match native.io {
+                crate::native::StageIo::Cs(cs) => cs.threads.iter().product::<u32>(),
+                _ => 0,
+            };
+            lower::set_rt_label(format!(
+                "hash={} wave64={} group={group}",
+                &blake3::hash(c.bytes).to_hex()[..16],
+                native.wave64
+            ));
+        }
+        lower::lower_rt(&parts)?
+    } else {
+        lower::lower(&parts)?
+    };
     let counted = match early {
         EarlyDepth::NotAsked => None,
         EarlyDepth::Given => Some(0),

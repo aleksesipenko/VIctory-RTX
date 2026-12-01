@@ -58,6 +58,9 @@ pub struct Part<'a> {
 
 #[derive(Debug, Clone)]
 pub struct Container<'a> {
+    /// The container's exact bytes (for the opt-in hardware DXR filter's
+    /// content id, `emit::rt_selected`; aleksesipenko/VIctory-RTX 6bfcaee).
+    pub(crate) bytes: &'a [u8],
     pub digest: [u8; 16],
     pub version: (u16, u16),
     pub parts: Vec<Part<'a>>,
@@ -102,6 +105,7 @@ impl<'a> Container<'a> {
             });
         }
         Ok(Container {
+            bytes: data,
             digest,
             version,
             parts,

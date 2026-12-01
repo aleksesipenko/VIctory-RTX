@@ -142,6 +142,24 @@ impl Bools {
         vars.into_iter().map(|v| self.atoms[v as usize]).collect()
     }
 
+    /// A mask branch can be uniform among the lanes reaching it even when
+    /// its BDD also contains EXEC. Check both valuations of the same SCC.
+    /// (Opt-in hardware DXR lifter only; aleksesipenko/VIctory-RTX c695a0f.)
+    pub(crate) fn uniform_on(&self, value: Bool, reach: Bool) -> bool {
+        let support = self.support(value);
+        if support.iter().all(|a| matches!(a, Atom::Uniform(_))) {
+            return true;
+        }
+        support.into_iter().filter(|a| matches!(a, Atom::Uniform(_))).any(|a| {
+            let v = self.ids[&a];
+            let Some(&scc) = self.unique.get(&(v, Bool::FALSE, Bool::TRUE)) else { return false };
+            [true, false].into_iter().any(|sign| {
+                !self.meet(&[(reach, true), (value, true), (scc, !sign)])
+                    && !self.meet(&[(reach, true), (value, false), (scc, sign)])
+            })
+        })
+    }
+
     fn vars(&self, b: Bool) -> Vec<u32> {
         let (mut seen, mut vars, mut stack) = (Vec::new(), Vec::new(), vec![b]);
         while let Some(b) = stack.pop() {
@@ -245,6 +263,13 @@ impl Bools {
     /// `meet` gives.
     pub fn meet_seen(&self, all: &[(Bool, bool)], seen: &mut Meets) -> bool {
         self.meet_within(all, MAX_MEET, seen)
+    }
+
+    /// [`Self::meet`] with a larger search (64 times the case splits) before it says yes
+    /// for want of an end: for a proof that is asked once per lifted traversal (native RT
+    /// only), where giving up costs the whole lift.
+    pub(crate) fn meet_deep(&self, all: &[(Bool, bool)]) -> bool {
+        self.meet_within(all, MAX_MEET << 6, &mut Meets::default())
     }
 
     /// [`Self::meet_seen`] with `budget` case splits.

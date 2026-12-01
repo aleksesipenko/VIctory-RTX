@@ -750,6 +750,51 @@ fn scc_of_a_mask_operation_joined_with_a_scalar_test_needs_the_skip_wave_wide() 
     eprintln!("ran on the hardware device: the inner test's SCC for every lane once some lane is inside");
 }
 
+/// A 32-lane console wave. Inside `if (t < s0)`, `s20 = ~exec_lo` holds the lanes outside `EXEC`
+/// (`CS_TraceShadowRays_FullAdaptive`, 0xae80). Per lane, `waveActiveBallot` inside the skip would
+/// miss the lanes that skipped; once the wave takes the skip together, every lane of the 32-lane
+/// host wave runs `s_not_b32` and the ballot captures all 32 bits.
+#[test]
+fn mask_holding_lanes_outside_exec_in_32_lane_skip_is_read_once_widened() {
+    let words = [
+        0xBE94_0380, // s_mov_b32 s20, 0
+        0x7D88_0000, // v_cmp_gt_u32 vcc_lo, s0, v0
+        0xBE8D_3C6A, // s_and_saveexec_b32 s13, vcc_lo
+        0xBF88_0001, // s_cbranch_execz over the next
+        0xBE94_077E, // s_not_b32 s20, exec_lo
+        0xBEFE_030D, // s_mov_b32 exec_lo, s13
+        0x7DA4_009F, // v_cmpx_eq_u32 exec_lo, 31, v0
+        0x7E0A_0214, // v_mov_b32 v5, s20
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 5 << 8, // buffer_store_dword v5, off, s[8:11], 0
+    ];
+    let native = native_of(&words, false, 32);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let branch = (0..p.blocks.len())
+        .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
+        .expect("the skip");
+    lower::take_needs();
+    let per_lane = lowered(&native, &p, &HashSet::new());
+    assert!(
+        matches!(&per_lane, Err(ShaderError::Unsupported { what, .. }) if *what == "a lane mask holding lanes elsewhere read as data"),
+        "{:?}",
+        per_lane.err()
+    );
+    let st = structure::structure(&p).expect("structure");
+    assert_eq!(lower::branches_around(&st, &lower::take_needs()), Some(vec![branch]));
+    let shader = lowered(&native, &p, &HashSet::from([branch])).expect("lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (below, expected) in [(0u32, 0u32), (10, !0x3FFu32), (32, 0)] {
+        let Some(got) = on_the_card(&shader, [below, 0]) else { return };
+        assert_eq!(got, expected, "{below} lanes inside");
+    }
+    eprintln!("ran on the hardware device: complement mask inside 32-lane skip holds all outside lanes");
+}
+
 /// A dispatch counted in threads: of the last group only the lanes below the
 /// count store (after DexNom/VIctory bc3cd4b0).
 #[test]

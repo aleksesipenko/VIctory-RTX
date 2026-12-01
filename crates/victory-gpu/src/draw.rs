@@ -1811,6 +1811,10 @@ impl State {
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
         }
+        // (native RT) The title's structures are not built: its builder does not run.
+        if kind == victory_shader::emit::USER_BVH_EMPTY {
+            return u32::from(!crate::pipeline::builder_runs());
+        }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
                 Some(&Root::View(address)) if kind == USER_ROOT_ADDRESS => address as u32,
@@ -2218,6 +2222,27 @@ impl State {
                         }
                         continue;
                     }
+                    if srv
+                        && (slot == victory_shader::emit::SLOT_HIT_NORMALS
+                            || slot == victory_shader::emit::SLOT_HIT_TABLES)
+                    {
+                        // Ours (opt-in native RT hit normals): the view heap's
+                        // table of instance tables by slot, and the sidecar's
+                        // pool. Without a pool every slot's table reads "none"
+                        // and the pool is never read: the table stands in.
+                        match self.heap_hit_tables(list, slot == victory_shader::emit::SLOT_HIT_NORMALS) {
+                            // SAFETY: an open list, which holds what it binds.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => once!("a shader takes hit normals without a view heap set"),
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_TABLE_STRIDES {
                         // Ours: the shader inspects typed view kinds for its
                         // descriptor tables only (already mirrored by `tables`),
@@ -2594,6 +2619,32 @@ impl State {
     /// The GPU address of the bound view heap's stride/kind table without
     /// running the bindless heap buffer/texture sweep (for shaders that only
     /// inspect descriptors already mirrored via their descriptor tables).
+    /// Opt-in native RT hit normals: the address of the set view heap's
+    /// table of instance tables by slot
+    /// (`victory_shader::emit::SLOT_HIT_TABLES`), or with `pool` that of the
+    /// sidecar's pool (`SLOT_HIT_NORMALS`; the table again if there is none).
+    fn heap_hit_tables(&self, list: &HostList, pool: bool) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let (buffer, gpu) = heap.host()?.hit_tables()?;
+        if pool
+            && let Some((buffer, gpu)) = crate::host::host().and_then(|h| h.dxr.as_ref()?.hit_normals())
+        {
+            if list.first_use(gpu as usize | 3) {
+                list.keep(buffer);
+            }
+            return Some(gpu);
+        }
+        if list.first_use(gpu as usize | 3) {
+            list.keep(buffer);
+        }
+        Some(gpu)
+    }
+
     fn heap_strides(&self, list: &HostList) -> Option<u64> {
         let heap = self
             .heaps

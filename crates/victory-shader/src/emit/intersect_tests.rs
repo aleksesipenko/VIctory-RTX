@@ -700,3 +700,38 @@ fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
         other => panic!("{:?}", other.map(|_| ())),
     }
 }
+
+#[test]
+fn a_proven_root_word_load_is_one_while_the_host_says_the_structures_are_not_built() {
+    // (hardware ray tracing) A peeled traversal starts its ray query only where the top level's
+    // root word, loaded from title memory, is positive; nothing writes that word while the
+    // title's builder does not run. The loads the peel proved (`lower::set_root_loads`, by
+    // machine offset) ask the host's word and give 1 while it says "not built"; any other
+    // load from title memory, and every load where the builder is asked for, stays as it is.
+    let words = [
+        0x7e04_0200u32, // v_mov_b32 v2, s0
+        0x7e06_0201,    // v_mov_b32 v3, s1
+        0xdc30_8000,    // global_load_dword v1, v[2:3] (at byte 8)
+        0x017d_0002,
+        0xbf81_0000, // s_endpgm
+    ];
+    let native = native(&words);
+    let asks = |shader: &HostShader| {
+        shader
+            .user_data
+            .iter()
+            .any(|u| u.root == RootType::Other(super::USER_BVH_EMPTY))
+    };
+    let build = |roots: Vec<usize>, probe: bool| {
+        super::ROOT_WORD_FOR_TESTS.with(|c| c.set(Some(probe)));
+        lower::set_root_loads(roots.into_iter().map(|at| (at, 1)).collect());
+        let r = build_compute_shader(&native);
+        lower::set_root_loads(Vec::new());
+        super::ROOT_WORD_FOR_TESTS.with(|c| c.set(None));
+        r.expect("lowers").0
+    };
+    assert!(asks(&build(vec![8], true)), "the root load asks the host");
+    assert!(!asks(&build(Vec::new(), true)), "a load nobody proved does not");
+    assert!(!asks(&build(vec![16], true)), "nor one at another place");
+    assert!(!asks(&build(vec![8], false)), "nor any while the builder is asked for (or native RT is off)");
+}

@@ -976,6 +976,22 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
     heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
 }
 
+/// Opt-in native RT: a TLAS descriptor can outlive several native
+/// generations without another guest write; every registered heap's TLAS
+/// slots are pointed at the newest ready one (under the submission lock).
+#[cfg(windows)]
+pub(crate) fn refresh_native_slots(side: &crate::dxr::Sidecar) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut fenced = false;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: the registry read lock keeps every registered heap alive.
+        let heap = unsafe { &*(at as *const Heap) };
+        if let Some(Some(h)) = heap.host.get() {
+            h.refresh_native_slots(side, &mut fenced);
+        }
+    }
+}
+
 /// Gives back a batch of dynamic slot ranges under a single `SHADER_HEAPS`
 /// read lock, grouping consecutive runs belonging to the same heap and `id`.
 #[cfg(windows)]

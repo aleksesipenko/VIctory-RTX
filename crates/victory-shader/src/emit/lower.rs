@@ -25,6 +25,14 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 #[path = "intersect.rs"]
 pub(super) mod intersect;
 
+/// Opt-in hardware DXR (`VICTORY_NATIVE_RT=1`): a recognized traversal loop
+/// lowered to SM 6.6 inline ray queries (aleksesipenko/VIctory-RTX 6bfcaee,
+/// 16d0f76, c695a0f; GPL-3.0). With the default [`LiftPlan`] nothing changes.
+#[path = "rayquery_lower.rs"]
+mod rayquery_lower;
+use rayquery_lower::{LiftPlan, RayState};
+pub(super) use rayquery_lower::{SHARED_ROOT, rt_label, set_root_loads, set_rt_label};
+
 type Why = &'static str;
 
 /// How an interpolation evaluates an input channel.
@@ -114,9 +122,47 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+    lower_impl(parts, counted, &LiftPlan::default())
+}
+
+/// [`lower`] with the program's traversal loops lifted to hardware ray
+/// queries where they are recognized (opt-in, `emit::rt_selected`); the
+/// software traversal again where the lifted lowering fails.
+pub(super) fn lower_rt(parts: &Parts) -> Result<Lowered, ShaderError> {
+    LIFTED.with(|l| l.borrow_mut().clear());
+    let counted = counted_in_threads(parts);
+    let plan = LiftPlan::recognize(parts, counted);
+    let result = lower_impl(parts, counted, &plan);
+    if let Ok(lowered) = &result {
+        plan.report_emitted(&lowered.dxil);
+        LIFTED.with(|l| *l.borrow_mut() = plan.blocks());
+    }
+    if let Err(ref e) = result
+        && !plan.entries.is_empty()
+    {
+        if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            eprintln!("RayQuery lowering declined: {e}; retrying software traversal [{}]", rayquery_lower::rt_label());
+        }
+        return lower_impl(parts, counted, &LiftPlan::software(plan.counted_pair));
+    }
+    result
+}
+
+thread_local! {
+    /// The guest blocks of the traversals [`lower_rt`]'s last translation on this thread
+    /// lifted (none when it kept them in software).
+    static LIFTED: std::cell::RefCell<HashSet<usize>> = std::cell::RefCell::new(HashSet::new());
+}
+
+/// See [`LIFTED`].
+pub(super) fn lifted_blocks() -> HashSet<usize> {
+    LIFTED.with(|l| l.borrow().clone())
+}
+
+fn lower_impl(parts: &Parts, counted: bool, plan: &LiftPlan) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad).run(counted) {
+        match Lower::new(parts, &bad, plan).run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -405,6 +451,9 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Opt-in hardware DXR: the traversal loops lifted to ray queries (none by default).
+    lift: &'a LiftPlan,
+    rays: RayState,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -1713,7 +1762,7 @@ fn unsupported(offset: usize, what: Why) -> Stop {
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
+    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, lift: &'a LiftPlan) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -1733,6 +1782,14 @@ impl<'a> Lower<'a> {
             s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+        // (the blocks a lifted traversal leaves out do not count; all of them without one)
+        let live_insts = || {
+            p.blocks
+                .iter()
+                .enumerate()
+                .filter(|(b, _)| !lift.removed(*b))
+                .flat_map(|(_, block)| &block.insts)
+        };
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
@@ -1762,7 +1819,7 @@ impl<'a> Lower<'a> {
         };
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes() / 4;
+            s.lds_dwords = if lift.dead_lds { 0 } else { cs.lds_bytes() / 4 };
             s.title_lds_dwords = s.lds_dwords;
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
@@ -1774,6 +1831,7 @@ impl<'a> Lower<'a> {
                     .blocks
                     .iter()
                     .enumerate()
+                    .filter(|(b, _)| !lift.removed(*b))
                     .flat_map(|(b, block)| {
                         block.insts.iter().filter_map(move |inst| {
                             let Fields::Valu(v) = &inst.fields else { return None };
@@ -1804,7 +1862,11 @@ impl<'a> Lower<'a> {
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
-            console_lanes = insts().any(|i| {
+            let mask_phi = p.blocks.iter().flat_map(|b| &b.phis).any(|phi| {
+                let is_mask = |v: Value| x.st.masks.contains_key(&v) || x.st.highs.contains_key(&v);
+                !is_mask(phi.value) && phi.args.iter().copied().any(is_mask)
+            });
+            console_lanes = live_insts().any(|i| {
                 let n = i.name();
                 n.starts_with("ds_swizzle")
                     || n.contains("permute")
@@ -1813,7 +1875,8 @@ impl<'a> Lower<'a> {
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
-            }) || first_lane
+            }) || mask_phi
+                || first_lane
                 || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
                 || !x.st.wide.is_empty();
@@ -1826,7 +1889,7 @@ impl<'a> Lower<'a> {
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
             if wave == 64 && host_max_wave() == 32 && (console_lanes || one_wave && s.lds_dwords > 0) {
-                let crosses = insts().any(|i| {
+                let crosses = live_insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
                         || matches!(n, "v_readlane_b32" | "v_writelane_b32")
@@ -1889,7 +1952,7 @@ impl<'a> Lower<'a> {
                 // `VICTORY_WAVE_WHY=1`: why a program keeps 64-lane waves (one line per reason)
                 if wave == 64 && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
                     let mut why: Vec<&str> = Vec::new();
-                    for i in insts() {
+                    for i in live_insts() {
                         let n = i.name();
                         let r = if n.starts_with("v_mbcnt") {
                             "v_mbcnt"
@@ -2148,6 +2211,8 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            lift,
+            rays: RayState::default(),
         }
     }
 
@@ -2738,6 +2803,8 @@ impl<'a> Lower<'a> {
 
     fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
         let p = self.x.p;
+        let lift = self.lift;
+        self.allocate_queries();
         // A host group has 32 KiB of LDS (D3D12): the program's LDS with the meetings' and
         // exchanges' dwords past it must fit (the triangle clip's collection program uses all 32 KiB).
         if self.pairs.is_some() && self.s.lds_dwords > HOST_LDS_DWORDS {
@@ -2773,6 +2840,9 @@ impl<'a> Lower<'a> {
             self.rpo[b] = n;
         }
         for (n, &b) in order.iter().enumerate() {
+            if lift.skipped.contains(&b) {
+                continue;
+            }
             self.block[b] = Some(if n == 0 {
                 self.s.entry
             } else {
@@ -2781,6 +2851,9 @@ impl<'a> Lower<'a> {
         }
         // Loop headers count iterations (`LOOP_LIMIT`).
         for &b in &order {
+            if lift.removed(b) {
+                continue;
+            }
             let header = p.blocks[b]
                 .preds
                 .iter()
@@ -2799,8 +2872,13 @@ impl<'a> Lower<'a> {
             self.block[order[0]] = Some(self.cur);
         }
         for &b in &order {
-            self.cur = self.block[b].expect("reachable");
+            let Some(block) = self.block[b] else { continue };
+            self.cur = block;
             self.cur_ir = b;
+            if let Some(&idx) = lift.entries.get(&b) {
+                self.lift_ray_loop(idx)?;
+                continue;
+            }
             let preds: Vec<usize> = p.blocks[b]
                 .preds
                 .iter()
@@ -2830,6 +2908,10 @@ impl<'a> Lower<'a> {
             }
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
+                if lift.skip_insts.contains(&(b, i)) {
+                    i += 1;
+                    continue;
+                }
                 self.inst(b, i)?;
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     for j in i + 1..end {
@@ -2845,9 +2927,14 @@ impl<'a> Lower<'a> {
                 self.lds_meeting();
             }
             self.tail[b] = Some(self.cur);
-            self.exit(b)?;
+            if let Some(&idx) = lift.anyhit_tails.get(&b) {
+                self.finish_anyhit(idx)?;
+            } else {
+                self.exit(b)?;
+            }
         }
         self.fill_phis()?;
+        self.finish_query_validity();
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -3121,6 +3208,9 @@ impl<'a> Lower<'a> {
             Some(&Val::Missing(w)) => return Err(w),
             Some(&val) => return Ok(val),
             None => {}
+        }
+        if let Some(&(bridge, rq, ci)) = self.rays.candidates.get(&v) {
+            return Ok(Val::I32(self.rays.cache.read(&mut self.s, self.cur, bridge, rq, ci)));
         }
         if let Some(&(param, dword)) = self.params.get(&v) {
             let val = self.user(param, dword);
@@ -3717,9 +3807,20 @@ impl<'a> Lower<'a> {
                 139,
                 &[h, byte, iu, mask, align],
             );
+            // (hardware ray tracing) The root word of a structure only the host has built.
+            let rootless = rayquery_lower::root_load(inst.machine.offset).filter(|_| n == 1 && crate::emit::root_word_given()).map(|word| {
+                let flag = self.host_word(RootType::Other(crate::emit::USER_BVH_EMPTY), 0, 0);
+                let zero = self.s.m.i32(0);
+                (self.s.m.cmp(self.cur, pred::NE, flag, zero), word)
+            });
+            let c = self.cur;
             for k in 0..n {
                 let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
+                let mut x = self.as_int(x);
+                if let Some((empty, word)) = rootless {
+                    let word = self.s.m.i32(word);
+                    x = self.s.m.select(c, empty, word, x);
+                }
                 self.write(inst, Reg::V(reg + k), x, guard);
             }
             return Ok(());
@@ -3887,6 +3988,13 @@ impl<'a> Lower<'a> {
             lo = sum;
         }
         let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
+        // (hardware ray tracing) The root word of a structure only the host has built, in the
+        // scalar form of a traversal whose wave shares one top level.
+        let rootless = rayquery_lower::root_load(inst.machine.offset).filter(|_| count == 1 && crate::emit::root_word_given()).map(|word| {
+            let flag = self.host_word(RootType::Other(crate::emit::USER_BVH_EMPTY), 0, 0);
+            let zero = self.s.m.i32(0);
+            (self.s.m.cmp(self.cur, pred::NE, flag, zero), word)
+        });
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
@@ -3903,7 +4011,11 @@ impl<'a> Lower<'a> {
             );
             for k in 0..n {
                 let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
+                let mut x = self.as_int(x);
+                if let Some((empty, word)) = rootless {
+                    let word = self.s.m.i32(word);
+                    x = self.s.m.select(c, empty, word, x);
+                }
                 self.write(inst, Reg::S(code + first + k), x, None);
             }
         }
@@ -3920,14 +4032,29 @@ impl<'a> Lower<'a> {
         let &m = self.x.st.masks.get(&lo).ok_or(LANE_MASK)?;
         // A mask that holds lanes outside EXEC where it is written (the complement of one,
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
-        // host waves know every lane runs that block.
-        let made = self.def_block.get(&lo).copied();
-        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
-        if !self.x.st.active.contains(&lo) && !whole {
-            if self.exchange.is_some() && !self.local {
-                need(made.unwrap_or(0));
+        // host waves or a host wave that is the whole console wave know every lane runs that
+        // block (after soldier16 fdd64a29).
+        if !self.x.st.active.contains(&lo) {
+            let made = self.def_block.get(&lo).copied();
+            let one_wave = self.exchange.is_none()
+                && self.halves.is_none()
+                && self.console_lanes
+                && self.mask_data == MaskData::Console;
+            let whole = if self.exchange.is_some() && !self.local {
+                made.is_none_or(|b| self.all_lanes(b))
+            } else if one_wave {
+                made.is_none_or(|b| {
+                    all_lane_blocks(self.x.st).is_some_and(|all| all.get(b).copied().unwrap_or(false))
+                })
+            } else {
+                false
+            };
+            if !whole {
+                if self.exchange.is_some() && !self.local || one_wave {
+                    need(made.unwrap_or(0));
+                }
+                return Err(MASK_ELSEWHERE);
             }
-            return Err(MASK_ELSEWHERE);
         }
         let (x, y) = match self.ballots.get(&lo) {
             Some(&xy) => xy,
@@ -6116,6 +6243,9 @@ impl<'a> Lower<'a> {
     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
+        if let Some(&meta) = self.lift.meta.get(&(b, i)) {
+            return self.ray_metadata(b, i, meta);
+        }
         let name = inst.name();
         self.local_ok = name.starts_with("s_bcnt1_i32_")
             || name.starts_with("s_ff1_i32_")
@@ -6222,9 +6352,12 @@ impl<'a> Lower<'a> {
         if ordered && r.is_ok() {
             self.memory_fence();
         }
+        // The first test of a shared-form version's guard, where a program has several.
+        let flag_guard = i == 0 && self.lift.flag_guards.contains(&b);
+        let r = if flag_guard { r.and_then(|()| self.flag_guard(inst)) } else { r };
         match r {
             Ok(()) => Ok(()),
-            Err(why) if effect => Err(unsupported(offset, why)),
+            Err(why) if effect || flag_guard => Err(unsupported(offset, why)),
             Err(why) => {
                 for &(_, v) in &inst.writes {
                     self.vals.insert(v, Val::Missing(why));
@@ -6232,6 +6365,28 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
         }
+    }
+
+    /// (hardware ray tracing) The guard of a lifted shared-form traversal lets a wave onto the
+    /// ray query only while the host says the title's structures are not built
+    /// (`USER_BVH_EMPTY`), in a program with several such versions: the guards' root words are
+    /// then all `SHARED_ROOT` ([`Self::memory_smem`]) and every version is taken, and
+    /// otherwise none is (`LiftPlan::admit_impl`: the software copy of one must not run after
+    /// the lifted form of another).
+    fn flag_guard(&mut self, inst: &Inst) -> Result<(), Why> {
+        let scc = inst.write(Reg::Scc).ok_or("a guard test without SCC")?;
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let bit = match self.get(scc)? {
+            Val::Bit(x) => x,
+            Val::I32(x) => self.s.m.cmp(c, pred::NE, x, zero),
+            Val::Missing(why) => return Err(why),
+        };
+        let flag = self.host_word(RootType::Other(crate::emit::USER_BVH_EMPTY), 0, 0);
+        let empty = self.s.m.cmp(c, pred::NE, flag, zero);
+        let both = self.s.m.bin(c, Bin::And, bit, empty);
+        self.set(Some(scc), Val::Bit(both));
+        Ok(())
     }
 
     /// Writes to buffers made before are seen, by every group, before those made after.
@@ -8581,7 +8736,7 @@ impl<'a> Lower<'a> {
             let r = if v.dpp.is_some() {
                 Err("a compare with DPP")
             } else {
-                self.compare(inst, rest)
+                self.compare(inst, rest, (b, i))
             };
             if let Err(why) = r {
                 for &(_, w) in &inst.writes {
@@ -11036,7 +11191,7 @@ impl<'a> Lower<'a> {
         })
     }
 
-    fn compare(&mut self, inst: &Inst, rest: &str) -> Result<(), Why> {
+    fn compare(&mut self, inst: &Inst, rest: &str, site: Site) -> Result<(), Why> {
         let (op, ty) = rest.rsplit_once('_').ok_or("a compare")?;
         let c = self.cur;
         let r = match ty {
@@ -11198,6 +11353,7 @@ impl<'a> Lower<'a> {
             }
             _ => return Err(inst.name()),
         };
+        let r = self.completed_timeout(site, r);
         self.lane_bits_for(inst, r);
         Ok(())
     }
@@ -13519,7 +13675,11 @@ impl<'a> Lower<'a> {
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
-                let x = self.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?;
+                let x = if self.lift.dead_exit_masks.contains(&(q, phi.value)) {
+                    self.s.m.bool(false)
+                } else {
+                    self.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?
+                };
                 incoming.push((x, qb));
             }
             self.s.m.set_phi(v, incoming);
@@ -13563,12 +13723,19 @@ impl<'a> Lower<'a> {
                 && phi
                     .args
                     .iter()
-                    .any(|a| matches!(self.vals.get(a), Some(Val::I32(_))));
+                    .any(|a| {
+                        matches!(self.vals.get(a), Some(Val::I32(_))) || self.rays.candidates.contains_key(a)
+                    });
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
+                if !bit && let Some(&(bridge, rq, ci)) = self.rays.candidates.get(&arg) {
+                    let x = self.rays.cache.read(&mut self.s, qb, bridge, rq, ci);
+                    incoming.push((x, qb));
+                    continue;
+                }
                 if self.read_phis.contains(&phi.value) && !self.vals.contains_key(&arg) {
                     let _ = self.lazy_barycentric(arg);
                     // A root parameter nothing read before the join (user

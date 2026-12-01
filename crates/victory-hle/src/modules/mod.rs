@@ -11,6 +11,9 @@
 #[cfg(windows)]
 pub mod apu;
 pub mod audio;
+/// Opt-in native RT: `XboxBvhBuilder.dll` hooks (`VICTORY_NATIVE_RT=1`).
+#[cfg(windows)]
+pub mod bvh_builder;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;

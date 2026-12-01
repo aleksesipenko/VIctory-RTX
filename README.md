@@ -1,17 +1,57 @@
-# foxhound
+# VIctory-RTX (Foxhound + Hardware DXR 1.1 Edition)
 
-A fork of an open-source compatibility layer (see *Credits*) that runs an Xbox Series title
-natively on Windows from files **you** supply. foxhound is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and
-DLSS Frame Generation in place of the title's own upscaling, the Series X profile at a native 2560x1440, and fewer
-stalls at scene cuts.
+An **NVIDIA RTX** fork of **[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)** that runs an Xbox Series title
+natively on Windows from files **you** supply. It combines foxhound's mature 2K DLSS Super Resolution, DLSS Frame Generation,
+and 32 GB RAM streaming pipeline with **opt-in Hardware DXR 1.1 Ray Tracing** (SM 6.6 `RayQuery` + GPU XDXR compressed-index
+decoding), native PlayStation DualSense haptics/triggers, 1440p/ultrawide UI layout fixes, and Wave32 compute correctness fixes.
+
+> **Branch note (2026-12-01):** `main` has been rebased onto `readmet3xt-lab/foxhound` (`94c3c5f`) with our RTX, DXR 1.1,
+> DualSense, UI-scale, and Wave32 patches ported on top. The earlier `VIctory-7900XTX`-based history (`2243460`) is preserved
+> unchanged on branch [`legacy-victory-rtx`](https://github.com/aleksesipenko/VIctory-RTX/tree/legacy-victory-rtx).
 
 > **This repository contains no game files, code or assets.** You need your own legally obtained copy of the
-> title. foxhound is not affiliated with or endorsed by the title's developer or publisher, Microsoft/Xbox,
-> NVIDIA or AMD. Official downloads come only from this repository's
-> [Releases](https://github.com/readmet3xt-lab/foxhound/releases); bundles elsewhere that include game files are
-> not ours. See [What is and is not here](#what-is-and-is-not-here) and [docs/asset-policy.md](docs/asset-policy.md).
+> title. This project is not affiliated with or endorsed by the title's developer or publisher, Microsoft/Xbox,
+> NVIDIA or AMD. See [What is and is not here](#what-is-and-is-not-here) and [docs/asset-policy.md](docs/asset-policy.md).
 
-## Quick start: the ready-made program
+## What VIctory-RTX adds over upstream foxhound
+
+- **Hardware DXR 1.1 Ray Tracing (`-RayTracing` / `-PureRT`):** Ported from [Dastano/foxhound `native-rt`](https://github.com/Dastano/foxhound/tree/native-rt) (`602285e`, built on our original VIctory-RTX DXR 1.1 sidecar & SM 6.6 `RayQuery` lifter). Decodes compressed XDXR `R16_TYPELESS` index streams on the GPU (`VICTORY_NATIVE_RT_DECODE=1`), builds packed hit normals (`VICTORY_NATIVE_RT_NORMALS=1`), uses `VICTORY_NATIVE_RT_FACE=decode+plain`, supports `VICTORY_AMBIENT_RT` banding, and disables `VICTORY_AMBIENT_SPECULAR` under `-RayTracing` so real RT reflections are not overwritten by the 160×90 depth stand-in. Off by default with zero RT-off overhead. See [docs/ray-tracing-rt-cores.md](docs/ray-tracing-rt-cores.md).
+- **Wave64 → Wave32 `v_readfirstlane_b32` cross-half fix:** Integrated from [PR #4](https://github.com/aleksesipenko/VIctory-RTX/pull/4) (`iugmojk`), preserving convergent first-lane reads across both Wave32 halves on NVIDIA/Intel compute hosts.
+- **Native PlayStation DualSense & DualSense Edge:** USB (`0x02`) and Bluetooth (`0x31` + CRC-32) haptics and adaptive triggers with firmware-aware vibration flags (`COMPATIBLE_VIBRATION2` for fw ≥ `0x0500`) and hardened disconnect/exit reset.
+- **1440p / 3440×1440 UI scale fix:** Dedicated `SETTINGS_CAVE` (`0x5E00000` UI pool) so in-game menus and HUD scale cleanly at native 1440p and ultrawide.
+- **Release F3 telemetry overlay & streaming stand-ins:** Live F3 performance/VRAM/RAM HUD enabled in Release builds, plus neutral stand-in views for invalidated compressed texture slots (`foxhound` PR #336).
+
+### Verified Live Baseline (RTX 4070 Ti SUPER 16 GB, i5-14600K, 32 GB RAM, 2560×1440 Series X, DLSS Quality Preset M + FrameGen)
+
+| Mode | Session | Stability | Measured Frame Rate | Notes |
+|---|---|---|---|---|
+| **RT Off** | 35 min open-world soak | 0 crashes, 0 TDRs | **FG med 32 / p90 38 / max 48 FPS** (`Present` med `0.4 ms`) | Clean streaming, DualSense USB fw `0x0630` verified |
+| **Native DXR 1.1 (`-RayTracing`)** | Live city & road test | 0 crashes, 0 TDRs | **Base med 15.7 / p90 19.6 FPS**, **FG med 30 / p90 36 / max 62 FPS** | `VICTORY_AMBIENT_SPECULAR=0`: smooth real RT car/glass reflections |
+| **Native DXR 1.1 (`-PureRT`)** | 18 min open-world soak | 0 crashes, clean exit | **11–18 base FPS** (spikes to `3.5 FPS` once 16 GB VRAM fills*) | `2.34B` XDXR triangles decoded (`0` rejected) |
+
+*\*Known open items on 16 GB cards with DXR enabled (next up):*
+1. **DXR BLAS eviction / GC:** without slab eviction, driving across the open world fills the sidecar's `budget/8` (~1.8 GB) reserve after ~7 minutes and triggers `LOCAL peak guard` refusals + shared-RAM spill (`6–8 GB`). Porting the GPU `blas_last_epoch` sweep from `legacy-victory-rtx` (`426c5a2`) is planned next.
+2. **Streamline `eWarnOutOfVRAM (39)` handling:** `streamline.rs` currently treats Streamline's non-fatal VRAM warning `39` as an evaluation error, skipping `output_written()`.
+3. **Unlifted RT shadow passes & `-PureRT` deep shadows:** `CS_TraceShadowRays_Checkerboard`, five computed-index `CS_TraceShadowRays_*`, and four `CS_RaytraceVBuffer_*` variants remain unlifted ([docs/ray-tracing-rt-cores.md](docs/ray-tracing-rt-cores.md)); `-PureRT` (`VICTORY_AMBIENT=0`) can crush shaded overhangs to black compared to `-RayTracing` with a low `VICTORY_AMBIENT_RT` floor.
+
+## Quick start: build and run (CLI / PowerShell)
+
+```powershell
+git clone https://github.com/aleksesipenko/VIctory-RTX
+cd VIctory-RTX
+cargo build --release --locked -p victory
+
+# Standard 1440p Series X run (DLSS Quality + FrameGen, RT off)
+.\scripts\play-foxhound.ps1 -Exe 'D:\Games\MyCopy' -Dlss quality -FrameGen
+
+# Opt-in Hardware DXR 1.1 Ray Tracing (recommended RT preset)
+.\scripts\play-foxhound.ps1 -Exe 'D:\Games\MyCopy' -Dlss quality -FrameGen -RayTracing
+
+# Opt-in Pure RT (all screen-space ambient stand-ins off)
+.\scripts\play-foxhound.ps1 -Exe 'D:\Games\MyCopy' -Dlss quality -FrameGen -PureRT
+```
+
+## Quick start: upstream foxhound launcher guide
 
 No tools, no build, no AI assistant. You need your own copy of the title and about 10 minutes.
 
@@ -547,6 +587,7 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 - [docs/findings.md](docs/findings.md): measurements behind the choices.
 - [docs/dlss.md](docs/dlss.md): DLSS and Frame Generation.
 - [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md): the title's ray tracing and the light estimate.
+- [docs/ray-tracing-rt-cores.md](docs/ray-tracing-rt-cores.md): hardware DXR 1.1 `RayQuery` lifting, XDXR compressed-index decoding, and known RT gaps.
 - [docs/replay.md](docs/replay.md): recording a frame and replaying it.
 - [docs/asset-policy.md](docs/asset-policy.md): what may and may not be in this repository.
 
@@ -561,6 +602,10 @@ checks the asset policy.
 A tree of other people's work with more on top. This repository starts from one commit; the history of the work
 before it is in the projects named here, whose authors wrote most of this code.
 
+- **[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)**: the NVIDIA RTX / DLSS / Frame Generation / 32 GB RAM base this tree is built on.
+- **[Dastano/foxhound (`native-rt`)](https://github.com/Dastano/foxhound/tree/native-rt)**: GPU XDXR compressed-index decoder, hit normals, `decode+plain` face winding, AnyHit/front-back RayQuery lifting, `VICTORY_AMBIENT_RT`, and DXR budget tuning ([PR #3](https://github.com/aleksesipenko/VIctory-RTX/pull/3)).
+- **iugmojk**: Wave64 → Wave32 convergent `v_readfirstlane_b32` cross-half exchange fix ([PR #4](https://github.com/aleksesipenko/VIctory-RTX/pull/4)).
+- **Fran-co-F** ([Issue #1](https://github.com/aleksesipenko/VIctory-RTX/issues/1)) & **Ahyildiz** ([Issue #2](https://github.com/aleksesipenko/VIctory-RTX/issues/2)): compressed XDXR BVH4 leaf validation and Blackwell RTX 5080 testing/reports.
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its contributors: the loader, the runtime
   services, the Direct3D 12 back end and the shader recompiler.
 - **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)** and the people whose pull requests it carries.

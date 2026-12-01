@@ -87,6 +87,50 @@ pub fn hardware_adapter() -> Option<(IDXGIAdapter1, String, u64)> {
     }
 }
 
+/// Enables the D3D12 debug layer once, before any device of the process is
+/// made (enabling it again while another test owns a live device can remove
+/// that device). For the opt-in native RT tests (`victory-gpu`'s `dxr`);
+/// from aleksesipenko/VIctory-RTX d9e411e.
+pub fn enable_debug_layer() -> Result<(), String> {
+    static ENABLED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    ENABLED
+        .get_or_init(|| {
+            let mut debug: Option<ID3D12Debug> = None;
+            // SAFETY: callers run this before their first device creation.
+            unsafe {
+                D3D12GetDebugInterface(&mut debug).map_err(err)?;
+                debug.ok_or("no ID3D12Debug")?.EnableDebugLayer();
+            }
+            Ok(())
+        })
+        .clone()
+}
+
+/// The info queue's stored messages (only errors and corruption with `errors_only`).
+fn debug_messages(queue: &ID3D12InfoQueue, errors_only: bool) -> Result<Vec<String>, String> {
+    let mut messages = Vec::new();
+    // SAFETY: the queried length sizes an aligned allocation; the text is
+    // copied while its allocation lives.
+    unsafe {
+        if errors_only && queue.GetNumMessagesDiscardedByMessageCountLimit() != 0 {
+            return Err("D3D12 discarded messages before inspection".into());
+        }
+        for i in 0..queue.GetNumStoredMessagesAllowedByRetrievalFilter() {
+            let mut len = 0;
+            queue.GetMessage(i, None, &mut len).map_err(err)?;
+            let mut storage = vec![0u64; len.div_ceil(8)];
+            let msg = storage.as_mut_ptr().cast::<D3D12_MESSAGE>();
+            queue.GetMessage(i, Some(msg), &mut len).map_err(err)?;
+            let m = &*msg;
+            if !errors_only || matches!(m.Severity, D3D12_MESSAGE_SEVERITY_ERROR | D3D12_MESSAGE_SEVERITY_CORRUPTION) {
+                let bytes = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength.saturating_sub(1));
+                messages.push(String::from_utf8_lossy(bytes).into_owned());
+            }
+        }
+    }
+    Ok(messages)
+}
+
 /// The adapter `hardware_adapter` takes from (adapter, name, own memory).
 fn pick_adapter<A>(all: Vec<(A, String, u64)>, named: Option<&str>) -> Option<(A, String, u64)> {
     let named = named.map(str::trim).filter(|n| !n.is_empty()).map(str::to_lowercase);
@@ -128,6 +172,59 @@ mod adapter_tests {
 }
 
 impl Host {
+    /// The hardware adapter whose name holds `name` (any case), with SM 6.6;
+    /// independent of WARP and of the process's adapter choice. (For the
+    /// opt-in native RT tests; aleksesipenko/VIctory-RTX d9e411e.)
+    pub fn on_adapter(name: &str) -> Result<Self, String> {
+        let name = name.trim().to_lowercase();
+        if name.is_empty() {
+            return Err("explicit adapter name required".into());
+        }
+        // SAFETY: plain D3D12/DXGI calls with valid out pointers.
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(err)?;
+            for i in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+                let Ok(desc) = adapter.GetDesc1() else { continue };
+                let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                if !String::from_utf16_lossy(&desc.Description[..len]).to_lowercase().contains(&name) {
+                    continue;
+                }
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                let device = device.ok_or("no device")?;
+                let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
+                device
+                    .CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut sm).cast(), size_of_val(&sm) as u32)
+                    .map_err(err)?;
+                if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
+                    return Err("adapter lacks SM 6.6".into());
+                }
+                return Ok(Host { device });
+            }
+            Err(format!("no adapter named {name}"))
+        }
+    }
+
+    /// The name of the adapter that made the device.
+    pub fn adapter_name(&self) -> Option<String> {
+        // SAFETY: plain adapter queries for a live device.
+        let desc = unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            factory.EnumAdapterByLuid::<IDXGIAdapter1>(self.device.GetAdapterLuid()).ok()?.GetDesc1().ok()?
+        };
+        Some(String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned())
+    }
+
+    /// The debug layer's errors so far, as one error (none: `Ok`); the
+    /// messages stay in the queue.
+    pub fn check_debug_errors(&self) -> Result<(), String> {
+        let queue = self.device.cast::<ID3D12InfoQueue>().map_err(err)?;
+        let errors = debug_messages(&queue, true)?;
+        if errors.is_empty() { Ok(()) } else { Err(errors.join("
+")) }
+    }
+
     /// The card `hardware_adapter` takes (else the default adapter), or WARP
     /// with `warp` (or `VICTORY_WARP=1`).
     pub fn new(warp: bool) -> Result<Self, String> {

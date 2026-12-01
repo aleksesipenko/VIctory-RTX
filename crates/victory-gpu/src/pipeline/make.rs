@@ -84,7 +84,8 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
-        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        // (with opt-in native RT the lifted traces find hits: their resolve stays)
+        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") || crate::dxr::requested();
         if builder {
             return false;
         }

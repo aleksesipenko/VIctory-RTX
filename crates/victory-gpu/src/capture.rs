@@ -47,7 +47,41 @@ pub(crate) fn listed(n: u64) -> bool {
     });
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let after = n.wrapping_sub(first);
-    named || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+    named || timed(n) || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+}
+
+/// `VICTORY_CAPTURE_AT=<seconds>,..`: frames by time instead of by number
+/// (how many frames the menus and a load take differs from run to run): for
+/// each time, counted from the first question here, the third frame after
+/// the one being built when it has passed and the two after it are listed.
+fn timed(n: u64) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static AT: std::sync::OnceLock<(std::time::Instant, Vec<(f64, AtomicU64)>)> = std::sync::OnceLock::new();
+    let (began, times) = AT.get_or_init(|| {
+        let list = std::env::var("VICTORY_CAPTURE_AT").unwrap_or_default();
+        let times = list
+            .split(',')
+            .filter_map(|t| t.trim().parse::<f64>().ok())
+            .map(|t| (t, AtomicU64::new(0)))
+            .collect();
+        (std::time::Instant::now(), times)
+    });
+    if times.is_empty() {
+        return false;
+    }
+    let now = began.elapsed().as_secs_f64();
+    times.iter().any(|(at, frame)| {
+        if frame.load(Relaxed) == 0 && now >= *at {
+            let pick = crate::queue::presented() + 3;
+            if frame.compare_exchange(0, pick, Relaxed, Relaxed).is_ok() {
+                tracing::info!(seconds = *at, frame = pick, "VICTORY_CAPTURE_AT: this frame is listed");
+            }
+        }
+        // That frame and the two after it: the title's own frame is spread
+        // over two of the host's (lists recorded ahead).
+        let first = frame.load(Relaxed);
+        first != 0 && (first..first + 3).contains(&n)
+    })
 }
 
 /// With a capture folder, for the frames [`listed`]: `what` is added to

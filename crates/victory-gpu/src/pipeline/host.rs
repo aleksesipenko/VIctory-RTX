@@ -526,6 +526,9 @@ impl HostPipeline {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
                             || slot == victory_shader::emit::SLOT_MEMORY
+                            // (opt-in native RT hit normals: no program has them today)
+                            || slot == victory_shader::emit::SLOT_HIT_NORMALS
+                            || slot == victory_shader::emit::SLOT_HIT_TABLES
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the

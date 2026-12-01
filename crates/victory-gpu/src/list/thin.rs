@@ -631,6 +631,24 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 /// Work of ours (`super::external`), boxed.
 const EXTERNAL: u64 = after(17);
+/// A captured native RT builder batch (`crate::dxr`, opt-in `VICTORY_NATIVE_RT=1`), boxed.
+const DXR: u64 = after(18);
+
+/// Writes down a native RT builder batch at this place of a title list's
+/// stream ([`super::queue_dxr`]); gives it back if the list is not written down.
+/// (aleksesipenko/VIctory-RTX 32a6462 keeps such batches beside the stream;
+/// here they are one more op of it.)
+pub(super) fn put_dxr(this: This, batch: crate::dxr::Captured) -> Result<(), crate::dxr::Captured> {
+    if !wanted() || !on() {
+        return Err(batch);
+    }
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return Err(batch);
+    }
+    front.put(DXR, &[Box::into_raw(Box::new(batch)) as u64]);
+    Ok(())
+}
 
 /// Writes down work of ours at this place of a title list's stream
 /// ([`super::external`]); gives it back if the list is not written down.
@@ -888,6 +906,16 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             // (A recording let go of drops it unrun.)
             if !skip {
                 super::run_external(list, work);
+            }
+            continue;
+        }
+        if op == DXR {
+            // SAFETY: made by `put_dxr`, named once.
+            let batch = *unsafe { Box::from_raw(w[0] as *mut crate::dxr::Captured) };
+            if skip {
+                crate::dxr::unrecorded(batch.count(), "thin recording let go");
+            } else {
+                super::dxr_boundary(list, batch);
             }
             continue;
         }

@@ -206,6 +206,55 @@ pub(crate) fn external(this: This, work: External) -> bool {
     true
 }
 
+/// Opt-in native RT (`VICTORY_NATIVE_RT=1`): called only by the installed
+/// `XboxBvhBuilder.dll` hooks, after the title's builder recorded into list
+/// `this`. Seals the producer part at the call boundary (later skinning or
+/// copies on the same list must not change what the build reads); the host
+/// sends the batch to the DXR sidecar right after that part
+/// (`HostList::set_dxr`). With `VICTORY_THIN=1` the boundary is written into
+/// the stream and made when the stream is translated.
+/// From aleksesipenko/VIctory-RTX 32a6462 (GPL-3.0).
+#[cfg(windows)]
+pub(crate) fn queue_dxr(this: This, batch: crate::dxr::Captured) {
+    if this.is_null() {
+        crate::dxr::unrecorded(batch.count(), "null list");
+        return;
+    }
+    let batch = match thin::put_dxr(this, batch) {
+        Ok(()) => return,
+        Err(batch) => batch,
+    };
+    dxr_boundary(this, batch);
+}
+
+/// [`queue_dxr`]'s cut: the part so far carries `batch` and is closed, a
+/// fresh host list continues with what the title set.
+#[cfg(windows)]
+fn dxr_boundary(this: This, batch: crate::dxr::Captured) {
+    // SAFETY: exclusively recorded by the guest or the thin translation.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let Some(current) = list.host.as_ref() else {
+        crate::dxr::unrecorded(batch.count(), "no backing list");
+        return;
+    };
+    let Some(fresh) = fresh_list() else {
+        crate::host::fail(format_args!("cannot split native RT producer list"));
+    };
+    current.set_dxr(batch);
+    current.close();
+    let done = list.host.replace(fresh).expect("checked above");
+    list.earlier.push(Part {
+        waits: std::mem::take(&mut list.gate),
+        host: done,
+    });
+    if let Some(host) = list.host.as_ref() {
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay(host);
+    }
+}
+
 /// [`external`]'s work on the list that records `this`'s calls.
 #[cfg(windows)]
 fn run_external(this: This, work: External) {

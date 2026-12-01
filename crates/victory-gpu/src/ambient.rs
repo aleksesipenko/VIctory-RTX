@@ -193,6 +193,41 @@ pub(crate) fn on() -> bool {
     (set() != Set::Off || specular().is_some()) && !crate::pipeline::builder_runs()
 }
 
+/// With the title's rays traced by the card (`VICTORY_NATIVE_RT=1`):
+/// `VICTORY_AMBIENT_RT=<least>[,<most>]` keeps the diffuse light the title's
+/// resolve leaves between `least` and `most` times the estimate (the idea of
+/// avatarmanz/VIctory-7900XTX 77137b9, GPL-3.0, by way of
+/// aleksesipenko/VIctory-RTX): the traced light is what is seen, the estimate
+/// a floor under it. `least` 0: no stand-in for the diffuse light. Unset:
+/// [`RT_BAND`]. Without native RT it does nothing.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Band {
+    least: f32,
+    most: f32,
+}
+
+/// The band while the card traces, unless `VICTORY_AMBIENT_RT` names one.
+const RT_BAND: Band = Band { least: 1.0, most: 4.0 };
+
+fn parse_band(set: &str) -> Option<Band> {
+    let mut parts = set.split(',').map(|p| p.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0));
+    let least = parts.next().flatten()?;
+    let most = parts.next().flatten().unwrap_or(RT_BAND.most).max(least).max(1e-3);
+    Some(Band { least, most })
+}
+
+fn rt_band() -> Option<Band> {
+    static SET: OnceLock<Option<Band>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        if !crate::dxr::requested() {
+            return None;
+        }
+        let band = parse_band(&std::env::var("VICTORY_AMBIENT_RT").unwrap_or_default()).unwrap_or(RT_BAND);
+        tracing::info!(least = band.least, most = band.most, "the stand-in keeps the traced diffuse light in a band (VICTORY_AMBIENT_RT)");
+        Some(band)
+    })
+}
+
 /// `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
 /// nothing take `share` of the estimate along the reflected direction
 /// instead of the sky's light; `sky` (0 to 1, 0 if not given) of them stays
@@ -750,6 +785,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         (_, Set::Estimate(level), _) => (level, 0.0f32),
         (_, Set::Constant(level), _) => (0.0, level),
     };
+    // While the card traces, the diffuse estimate is a floor of `least` times
+    // itself and the title's light counts up to `most` times the estimate.
+    let band = if role == Role::Resolve && constant == 0.0 { rt_band() } else { None };
+    if band.is_some_and(|b| b.least == 0.0) {
+        return false;
+    }
+    let (level, most) = band.map_or((level, 4.0), |b| (level * b.least, b.most / b.least));
     let estimate = role == Role::Miss || constant == 0.0;
     if role != Role::Radiance && estimate && !KEPT.load(Ordering::Relaxed) {
         if role == Role::Miss {
@@ -779,7 +821,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
-    words[9] = 4.0f32.to_bits();
+    words[9] = most.to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
@@ -837,6 +879,16 @@ mod tests {
         assert_eq!(parse("0.8"), Set::Estimate(0.8));
         assert_eq!(parse("constant:0.3"), Set::Constant(0.3));
         assert_eq!(parse("constant:nan"), Set::Off);
+    }
+
+    #[test]
+    fn band_settings() {
+        assert_eq!(parse_band("0.3,6"), Some(Band { least: 0.3, most: 6.0 }));
+        assert_eq!(parse_band("0.5"), Some(Band { least: 0.5, most: 4.0 }));
+        assert_eq!(parse_band("0"), Some(Band { least: 0.0, most: 4.0 }));
+        assert_eq!(parse_band("6,2"), Some(Band { least: 6.0, most: 6.0 }));
+        assert_eq!(parse_band(""), None);
+        assert_eq!(parse_band("x"), None);
     }
 
     #[test]

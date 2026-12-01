@@ -35,6 +35,10 @@ describes to it, and the traversal loops live in 64 of the title's own
 programs. This fork runs the title's builder and traversal as translated
 shaders and emulates the one instruction.
 
+(Since then an opt-in path does map it onto DXR 1.1: the builder's calls are
+mirrored as host structures and the traversal loops lifted to inline ray
+queries; see [ray-tracing-rt-cores.md](ray-tracing-rt-cores.md).)
+
 ## What this fork adds
 
 1. **The builder programs translate** (all 52, with host pipelines on the RX
